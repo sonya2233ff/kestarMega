@@ -129,8 +129,24 @@ def build_parser() -> argparse.ArgumentParser:
     mark.add_argument("--status", required=True, choices=ALLOWED_STATUSES)
 
     sub.add_parser("categories", help="List configured categories and template files")
+
+    # === NEW COMMANDS ===
+    sub.add_parser("stats", help="Show ad statistics (total, by status, by category, by platform)")
+
+    post_cmd = sub.add_parser("post", help="Post one ad via browser automation (Playwright)")
+    post_cmd.add_argument("--id", type=int, required=True, dest="post_id", help="Ad ID to post")
+    post_cmd.add_argument("--platform", choices=["kijiji", "facebook"], default=None,
+                          help="Target platform (default: ad's platform field)")
+    post_cmd.add_argument("--dry-run", action="store_true",
+                          help="Fill the form but do not submit (saves screenshot)")
+
+    sub.add_parser("schedule", help="Start the automated posting scheduler")
     return parser
 
+
+# ------------------------------------------------------------------
+# Existing command handlers (unchanged)
+# ------------------------------------------------------------------
 
 def cmd_add(args: argparse.Namespace, config: dict[str, Any], db: Database, gen: TextGenerator) -> int:
     platform = args.platform or config["default_platform"]
@@ -204,72 +220,198 @@ def cmd_categories(config: dict[str, Any], gen: TextGenerator) -> int:
     return 0
 
 
-def _store_generated_ad(db: Database, ad: dict[str, Any]) -> int:
-    ad_id = db.add_ad(
-        platform=ad["platform"],
-        category=ad["category"],
-        title=ad["title"],
-        description=ad["description"],
-        location=ad["location"],
-        status=ad.get("status") or "pending",
-    )
-    db.record_template_use(
-        category=ad["category"],
-        template_used=ad["template_used"],
-        variations_count=ad["variations_count"],
-    )
-    return ad_id
+# ------------------------------------------------------------------
+# New command handlers
+# ------------------------------------------------------------------
 
+def cmd_stats(args: argparse.Namespace, db: Database) -> int:
+    """Show statistics about stored ads."""
+    all_ads = db.list_ads()
+    total = len(all_ads)
+
+    statuses: dict[str, int] = {}
+    categories_count: dict[str, int] = {}
+    platforms: dict[str, int] = {}
+
+    for ad in all_ads:
+        s = ad.get("status", "unknown")
+        statuses[s] = statuses.get(s, 0) + 1
+        c = ad.get("category", "unknown")
+        categories_count[c] = categories_count.get(c, 0) + 1
+        p = ad.get("platform", "unknown")
+        platforms[p] = platforms.get(p, 0) + 1
+
+    print(f"📊  Kestar Ad Statistics")
+    print(f"    Total ads:  {total}")
+    print()
+    print("  By status:")
+    for s, count in sorted(statuses.items()):
+        print(f"    {s:<10}  {count}")
+    print()
+    print("  By category:")
+    for c, count in sorted(categories_count.items(), key=lambda x: -x[1]):
+        print(f"    {c:<12}  {count}")
+    print()
+    print("  By platform:")
+    for p, count in sorted(platforms.items(), key=lambda x: -x[1]):
+        print(f"    {p:<12}  {count}")
+    return 0
+
+
+def cmd_post(args: argparse.Namespace, db: Database, config: dict[str, Any]) -> int:
+    """Post one ad via browser automation."""
+    ad = db.get_ad(args.post_id)
+    if not ad:
+        print(f"❌ Ad #{args.post_id} not found.")
+        return 1
+
+    platform = args.platform or ad.get("platform", "kijiji")
+    if platform == "manual":
+        print("ℹ️  Ad platform is 'manual'. Use --platform kijiji or facebook to override.")
+        platform = "kijiji"
+
+    print(f"🚀  Posting ad #{ad['id']} to {platform}...")
+    if args.dry_run:
+        print("    (dry-run mode — form will be filled but NOT submitted)")
+
+    if platform == "kijiji":
+        from posters.kijiji import KijijiPoster
+        poster = KijijiPoster(headless=False, dry_run=args.dry_run)
+    elif platform == "facebook":
+        from posters.facebook import FacebookMarketplacePoster
+        poster = FacebookMarketplacePoster(headless=False, dry_run=args.dry_run)
+    else:
+        print(f"❌ Unknown platform: {platform}")
+        return 1
+
+    accounts_path = ROOT / "accounts.yaml"
+    if not accounts_path.is_file():
+        print("❌ accounts.yaml not found. Create it with your credentials first.")
+        return 1
+    with accounts_path.open("r", encoding="utf-8") as f:
+        accounts_data = yaml.safe_load(f) or {}
+    accounts = accounts_data.get("accounts") or {}
+    account = accounts.get(platform, {})
+    username = account.get("username", "")
+    password = account.get("password", "")
+
+    if not username or not password:
+        print(f"❌ No credentials for {platform} in accounts.yaml")
+        return 1
+
+    import asyncio
+
+    async def run():
+        try:
+            await poster.start()
+            await poster.login(username, password)
+            ad_data = {
+                "category": ad.get("category", ""),
+                "title": ad.get("title", ""),
+                "description": ad.get("description", ""),
+                "city": ad.get("location", "").replace(", ON", ""),
+                "price": ad.get("price"),
+                "phone": ad.get("phone", "647-770-4820"),
+                "photo_paths": ad.get("photo_paths") or [],
+            }
+            result = await poster.create_ad(ad_data)
+            return result
+        finally:
+            await poster.close()
+
+    result = asyncio.run(run())
+
+    if result.get("success"):
+        db.update_status(ad["id"], "posted", url=result.get("url"))
+        print(f"✅  Ad #{ad['id']} posted on {platform}")
+        if result.get("url"):
+            print(f"    URL: {result['url']}")
+    else:
+        db.update_status(ad["id"], "failed", error=result.get("error"))
+        print(f"❌  Posting failed: {result.get('error', 'Unknown error')}")
+        return 1
+    return 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    """Start the scheduler process."""
+    import subprocess
+    scheduler_path = ROOT / "scheduler.py"
+    if not scheduler_path.is_file():
+        print("❌ scheduler.py not found.")
+        return 1
+    print("⏳ Starting scheduler...")
+    subprocess.run([sys.executable, str(scheduler_path)])
+    return 0
+
+
+# ------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------
 
 def _print_ad(ad_id: int, ad: dict[str, Any]) -> None:
-    print(f"Saved ad #{ad_id} [{ad['status']}]")
-    print(f"Category : {ad['category']}")
-    print(f"Platform : {ad['platform']}")
-    print(f"Location : {ad['location']}")
-    print(f"Title    : {ad['title']}")
-    print(f"Offer    : {ad['offer']}")
-    images = ad.get("images") or []
-    if images:
-        print("Photos   :")
-        for image in images:
-            print(f"  - {image}")
-    else:
-        print("Photos   : none found in the category folder")
-    print("Description:")
-    print(ad["description"])
+    print(f"#{ad_id}  {ad['category']} | {ad['location']} | {ad['platform']}")
+    print(f"      Title: {ad['title']}")
+    desc = ad["description"]
+    if len(desc) > 150:
+        desc = desc[:147] + "..."
+    print(f"      Desc:  {desc}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _store_generated_ad(db: Database, ad: dict[str, Any]) -> int:
+    """Insert a generated ad dict into the database and return its id."""
+    return db.add_ad(ad)
+
+
+# ------------------------------------------------------------------
+# Entry point
+# ------------------------------------------------------------------
+
+def main() -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
+
+    if args.command == "schedule":
+        return cmd_schedule(args)
+
     try:
         config = load_config(Path(args.config))
-        db = Database(config["database_path"])
+    except ConfigError as exc:
+        print(f"Config error: {exc}")
+        return 1
+
+    db = Database(config["database_path"])
+
+    if args.command == "stats":
+        return cmd_stats(args, db)
+
+    if args.command == "post":
+        return cmd_post(args, db, config)
+
+    try:
         gen = TextGenerator(
             templates_dir=config["templates_path"],
             images_dir=config["images_path"],
             business=config["business"],
         )
-        if args.command == "add":
-            return cmd_add(args, config, db, gen)
-        if args.command == "add-all":
-            return cmd_add_all(args, config, db, gen)
-        if args.command == "list":
-            return cmd_list(args, db)
-        if args.command == "export":
-            return cmd_export(args, db)
-        if args.command == "mark":
-            return cmd_mark(args, db)
-        if args.command == "categories":
-            return cmd_categories(config, gen)
-        parser.error(f"Unknown command: {args.command}")
-        return 2
-    except (ConfigError, DatabaseError, TextGeneratorError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except TextGeneratorError as exc:
+        print(f"Generator error: {exc}")
         return 1
-    except KeyboardInterrupt:
-        print("Cancelled.", file=sys.stderr)
-        return 130
+
+    if args.command == "add":
+        return cmd_add(args, config, db, gen)
+    if args.command == "add-all":
+        return cmd_add_all(args, config, db, gen)
+    if args.command == "list":
+        return cmd_list(args, db)
+    if args.command == "export":
+        return cmd_export(args, db)
+    if args.command == "mark":
+        return cmd_mark(args, db)
+    if args.command == "categories":
+        return cmd_categories(config, gen)
+    parser.print_help()
+    return 1
 
 
 if __name__ == "__main__":

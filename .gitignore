@@ -12,3 +12,6 @@ posts_today.csv
 export_*.csv
 export_*.json
 export_*.txt
+accounts.yaml
+*.png
+poster.log

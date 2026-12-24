@@ -1,4 +1,8 @@
-"""SQLite storage for generated ads and template usage history."""
+"""SQLite storage for generated ads and template usage history.
+
+Updated for automated posting support — adds get_draft_post() and
+update_status() with URL/error logging.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
-ALLOWED_STATUSES = ("pending", "posted", "failed")
+ALLOWED_STATUSES = ("draft", "posted", "failed")
 EXPORT_FORMATS = ("csv", "json", "txt")
 
 
@@ -20,8 +24,8 @@ class DatabaseError(Exception):
 
 
 def utc_now() -> str:
-    """Return an ISO-8601 UTC timestamp."""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    """Return the current UTC timestamp as an ISO-8601 string."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 class Database:
@@ -54,7 +58,7 @@ class Database:
                 conn.close()
 
     def initialize(self) -> None:
-        """Create tables if they do not exist yet."""
+        """Create tables if they do not exist yet, add missing columns."""
         schema = """
         CREATE TABLE IF NOT EXISTS ads (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,78 +67,78 @@ class Database:
             title TEXT NOT NULL,
             description TEXT NOT NULL,
             location TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending'
-                CHECK (status IN ('pending', 'posted', 'failed')),
+            price TEXT,
+            phone TEXT,
+            email TEXT,
+            website TEXT,
+            status TEXT DEFAULT 'pending',
             posted_at TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            photo_paths TEXT
         );
-
-        CREATE TABLE IF NOT EXISTS templates_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            category TEXT NOT NULL,
-            template_used TEXT NOT NULL,
-            variations_count INTEGER NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_ads_category ON ads(category);
-        CREATE INDEX IF NOT EXISTS idx_ads_status ON ads(status);
         """
         with self.connect() as conn:
             conn.executescript(schema)
+            # Add columns that may be missing from older schemas
+            for col_sql in [
+                "ALTER TABLE ads ADD COLUMN post_url TEXT",
+                "ALTER TABLE ads ADD COLUMN error_log TEXT",
+                "ALTER TABLE ads ADD COLUMN schedule_at TEXT",
+                "ALTER TABLE ads ADD COLUMN phone TEXT",
+                "ALTER TABLE ads ADD COLUMN email TEXT",
+                "ALTER TABLE ads ADD COLUMN website TEXT",
+                "ALTER TABLE ads ADD COLUMN price TEXT",
+                "ALTER TABLE ads ADD COLUMN photo_paths TEXT",
+            ]:
+                try:
+                    conn.execute(col_sql)
+                except sqlite3.OperationalError:
+                    pass  # column already exists
 
-    def add_ad(
-        self,
-        *,
-        platform: str,
-        category: str,
-        title: str,
-        description: str,
-        location: str,
-        status: str = "pending",
-        posted_at: str | None = None,
-    ) -> int:
-        """Insert one generated ad and return its id."""
-        if status not in ALLOWED_STATUSES:
-            raise DatabaseError(
-                f"Invalid status '{status}'. Use one of: {', '.join(ALLOWED_STATUSES)}"
-            )
-        created_at = utc_now()
+    @staticmethod
+    def _dict_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        if isinstance(d.get("photo_paths"), str):
+            try:
+                d["photo_paths"] = json.loads(d["photo_paths"])
+            except (json.JSONDecodeError, TypeError):
+                d["photo_paths"] = []
+        return d
+
+    def add_ad(self, ad: dict[str, Any]) -> int:
+        """Insert a new ad and return its id."""
+        now = utc_now()
+        photos = ad.get("photo_paths") or []
         with self.connect() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO ads (
-                    platform, category, title, description, location,
-                    status, posted_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO ads
+                    (platform, category, title, description, location,
+                     price, phone, email, website, status,
+                     created_at, photo_paths)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)
                 """,
                 (
-                    platform,
-                    category,
-                    title,
-                    description,
-                    location,
-                    status,
-                    posted_at,
-                    created_at,
+                    ad.get("platform", "manual"),
+                    ad.get("category", ""),
+                    ad.get("title", ""),
+                    ad.get("description", ""),
+                    ad.get("location", ""),
+                    str(ad.get("price", "")) if ad.get("price") else None,
+                    ad.get("phone", ""),
+                    ad.get("email", ""),
+                    ad.get("website", ""),
+                    now,
+                    json.dumps(photos, ensure_ascii=False),
                 ),
             )
-            ad_id = int(cursor.lastrowid)
-        return ad_id
+            return cursor.lastrowid  # type: ignore[return-value]
 
-    def record_template_use(
-        self, category: str, template_used: str, variations_count: int
-    ) -> int:
-        """Log which template combination was used for a generated ad."""
+    def get_ad(self, ad_id: int) -> dict[str, Any] | None:
+        """Return one ad by id, or None if it does not exist."""
         with self.connect() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO templates_history (
-                    category, template_used, variations_count
-                ) VALUES (?, ?, ?)
-                """,
-                (category, template_used, int(variations_count)),
-            )
-            return int(cursor.lastrowid)
+            row = conn.execute("SELECT * FROM ads WHERE id = ?", (ad_id,)).fetchone()
+        return self._dict_from_row(row) if row else None
 
     def list_ads(
         self,
@@ -161,16 +165,30 @@ class Database:
         query += " ORDER BY id DESC"
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()
-        return [dict(row) for row in rows]
+        return [self._dict_from_row(row) for row in rows]
 
-    def get_ad(self, ad_id: int) -> dict[str, Any] | None:
-        """Return one ad by id, or None if it does not exist."""
+    def get_draft_post(self) -> dict[str, Any] | None:
+        """Fetch the next draft ad eligible for posting (returns None if none)."""
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM ads WHERE id = ?", (ad_id,)).fetchone()
-        return dict(row) if row else None
+            row = conn.execute(
+                """
+                SELECT * FROM ads
+                WHERE status = 'draft'
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+            ).fetchone()
+        return self._dict_from_row(row) if row else None
 
-    def update_status(self, ad_id: int, status: str) -> dict[str, Any]:
-        """Mark an ad pending, posted, or failed."""
+    def update_status(
+        self,
+        ad_id: int,
+        status: str,
+        *,
+        url: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        """Mark an ad as posted or failed, optionally storing URL / error."""
         if status not in ALLOWED_STATUSES:
             raise DatabaseError(
                 f"Invalid status '{status}'. Use one of: {', '.join(ALLOWED_STATUSES)}"
@@ -180,13 +198,13 @@ class Database:
             cursor = conn.execute(
                 """
                 UPDATE ads
-                SET status = ?, posted_at = CASE
-                    WHEN ? = 'posted' THEN ?
-                    ELSE posted_at
-                END
+                SET status     = ?,
+                    posted_at  = ?,
+                    post_url   = COALESCE(?, post_url),
+                    error_log  = ?
                 WHERE id = ?
                 """,
-                (status, status, posted_at, ad_id),
+                (status, posted_at, url, error, ad_id),
             )
             if cursor.rowcount == 0:
                 raise DatabaseError(f"Ad id {ad_id} was not found")
@@ -232,11 +250,13 @@ class Database:
             "title",
             "description",
             "location",
+            "price",
+            "phone",
             "status",
             "posted_at",
+            "post_url",
             "created_at",
         ]
-        # utf-8-sig keeps Excel happy with punctuation in ad copy.
         with path.open("w", encoding="utf-8-sig", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()

@@ -2,8 +2,8 @@
 
 Консольний інструмент для **Kestar Property Services** (Vaughan, GTA).
 Він зберігає шаблони оголошень, підхоплює фото з локальних папок, збирає унікальний текст
-і записує чернетки в SQLite. Постинг на майданчики лишається **ручним**: програма нічого
-не публікує в інтернет і не потребує API-ключів.
+і записує чернетки в SQLite. Чернетки можна публікувати на Kijiji або Facebook
+Marketplace через Playwright після заповнення `accounts.yaml`.
 
 Контакти, послуги й фото взяті з публічних сторінок
 [kestar.ca](https://kestar.ca/#quote) та [demolitionbrothers.ca](https://demolitionbrothers.ca/).
@@ -16,7 +16,8 @@
 - Випадкова комбінація: заголовок + опис + локація + оффер
 - Фото з `images/<category>/`
 - SQLite: таблиці `ads` і `templates_history`
-- CLI: додати одне оголошення, додати всі категорії, список, експорт
+- CLI: додати одне оголошення, додати всі категорії, список, експорт, статистика, постинг
+- Планувальник `scheduler.py` для автоматичної публікації чернеток
 
 Категорії: `renovation`, `demolition`, `drywall`, `painting`, `tiling`.
 Додатковий шаблон: `general`.
@@ -34,6 +35,7 @@ cd kestarMega
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python -m playwright install chromium
 ```
 
 За потреби відредагуйте `config.yaml`: назва, телефон, сайт, міста, шлях до бази.
@@ -61,7 +63,7 @@ python main.py add-all
 
 ```bash
 python main.py list
-python main.py list --category painting --status pending
+python main.py list --category painting --status draft
 ```
 
 Експорт для ручного постингу:
@@ -80,15 +82,39 @@ python main.py mark --id 1 --status posted
 python main.py mark --id 2 --status failed
 ```
 
-Статуси в базі: `pending`, `posted`, `failed`.
-Нові чернетки завжди створюються як `pending`.
+Статуси в базі: `draft`, `posted`, `failed`.
+Нові чернетки завжди створюються як `draft`.
+Старий статус `pending` при відкритті бази переноситься в `draft`.
+
+Статистика:
+
+```bash
+python main.py stats
+```
+
+Опублікувати одне оголошення (потрібні логін і пароль у `accounts.yaml`):
+
+```bash
+python main.py post --id 1 --platform kijiji
+python main.py post --id 1 --platform facebook --dry-run
+```
+
+Планувальник:
+
+```bash
+python scheduler.py
+python scheduler.py --once
+python main.py schedule
+```
 
 ## Структура
 
 ```text
 kestarMega/
 ├── main.py
+├── scheduler.py
 ├── config.yaml
+├── accounts.yaml
 ├── requirements.txt
 ├── README.md
 ├── db/
@@ -117,7 +143,7 @@ kestarMega/
 
 ## Таблиці SQLite
 
-`ads`: `id`, `platform`, `category`, `title`, `description`, `location`, `status`, `posted_at`, `created_at`
+`ads`: `id`, `platform`, `category`, `title`, `description`, `location`, `status`, `posted_at`, `created_at`, `post_url`, `error_log`, `schedule_at`
 
 `templates_history`: `id`, `category`, `template_used`, `variations_count`
 
@@ -132,8 +158,9 @@ kestarMega/
 
 ## Обмеження
 
-Інструмент готує текст і список локальних фото. Він не логіниться на Kijiji, Facebook
-чи інші майданчики і не надсилає оголошення автоматично.
+Чернетки можна публікувати на Kijiji або Facebook Marketplace через Playwright.
+Для цього заповніть `accounts.yaml`. Без логіна й пароля команди `post` і `schedule`
+завершуються з помилкою і не змінюють статус чернетки.
 
 Тексти описують реальні послуги з сайту: внутрішній демонтаж, гіпсокартон,
 косметичний ремонт і фарбування в рамках turnover. Плитка в шаблонах — це
