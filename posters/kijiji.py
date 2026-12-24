@@ -21,9 +21,12 @@ class KijijiLoginError(RuntimeError):
 class KijijiPoster(BasePoster):
     """Post ads to Kijiji Canada via browser automation."""
 
+    HOME_URL = "https://www.kijiji.ca/"
     # Old /t-login.html now 404s. Current sign-in starts here and redirects to id.kijiji.ca.
     LOGIN_URL = "https://www.kijiji.ca/consumer/login"
-    POST_AD_URL = "https://www.kijiji.ca/p-ad.html"
+    # /p-ad.html currently 404s. Kijiji's Post Ad button opens this category page.
+    POST_AD_URL = "https://www.kijiji.ca/p-select-category.html"
+    MANUAL_VERIFY_TIMEOUT_MS = 180_000
 
     EMAIL_SELECTORS = (
         "#username",
@@ -79,6 +82,16 @@ class KijijiPoster(BasePoster):
         r"wrong (?:email|password)|account (?:locked|disabled)",
         re.I,
     )
+    EMAIL_CODE_TEXT = re.compile(
+        r"enter the (?:verification |security )?code|"
+        r"we sent (?:you )?a (?:code|text)|"
+        r"confirm it(?:'| i)?s you|"
+        r"two[- ]factor|"
+        r"multi[- ]factor|"
+        r"verification code|"
+        r"email code",
+        re.I,
+    )
 
     async def login(self, username: str, password: str) -> None:
         """Log in to Kijiji with the given credentials."""
@@ -87,6 +100,13 @@ class KijijiPoster(BasePoster):
 
         page = self.page
         try:
+            await page.goto(self.HOME_URL, wait_until="domcontentloaded")
+            await self.random_delay(1.5, 3.0)
+            await self._dismiss_consent()
+            if await self._looks_logged_in():
+                logger.info("Kijiji session already signed in; skipping credential login")
+                return
+
             await page.goto(self.LOGIN_URL, wait_until="domcontentloaded")
             await self.random_delay(1.5, 3.0)
             await self._wait_for_login_page_ready()
@@ -94,6 +114,11 @@ class KijijiPoster(BasePoster):
             if await self._looks_logged_in():
                 logger.info("Kijiji already signed in for %s", username)
                 return
+
+            if not username or not password:
+                raise KijijiLoginError(
+                    "Kijiji is not signed in in the open Chrome window, and no credentials were provided."
+                )
 
             await self._raise_if_challenge("before credentials")
             email = await self._wait_for_login_field(
@@ -267,6 +292,9 @@ class KijijiPoster(BasePoster):
         elapsed = 0
         step = 500
         while elapsed <= deadline_ms:
+            if await self._email_code_pending():
+                await self._wait_for_manual_verification("after submitting credentials")
+                return
             await self._raise_if_challenge("after submitting credentials")
             if await self._looks_logged_in():
                 return
@@ -369,6 +397,9 @@ class KijijiPoster(BasePoster):
             body = ""
         # Ignore the invisible reCAPTCHA badge label on the normal sign-in form.
         cleaned = re.sub(r"protected by reCAPTCHA", "", body, flags=re.I)
+        if self.EMAIL_CODE_TEXT.search(cleaned):
+            await self._wait_for_manual_verification(when)
+            return
         if self.CHALLENGE_TEXT.search(cleaned) and not await self._login_form_visible():
             match = self.CHALLENGE_TEXT.search(cleaned)
             snippet = match.group(0) if match else "challenge"
@@ -389,6 +420,44 @@ class KijijiPoster(BasePoster):
                     f"Kijiji login opened an error page {when}."
                 )
             )
+
+    async def _email_code_pending(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        try:
+            body = await page.locator("body").inner_text(timeout=2_000)
+        except Exception:
+            return False
+        return bool(self.EMAIL_CODE_TEXT.search(body))
+
+    async def _wait_for_manual_verification(self, when: str) -> None:
+        """Wait while the operator enters a Kijiji email/SMS code in the open Chrome window."""
+        page = self.page
+        if not page:
+            return
+        logger.info(
+            "Kijiji asked for a verification code %s. Enter it in the open Chrome window.",
+            when,
+        )
+        elapsed = 0
+        step = 1_000
+        while elapsed <= self.MANUAL_VERIFY_TIMEOUT_MS:
+            if await self._looks_logged_in():
+                logger.info("Kijiji verification completed in the existing Chrome session")
+                return
+            if not await self._email_code_pending() and not await self._login_form_visible():
+                host = urlparse(page.url).hostname or ""
+                if host.endswith("kijiji.ca") and host != "id.kijiji.ca":
+                    return
+            await page.wait_for_timeout(step)
+            elapsed += step
+        raise KijijiLoginError(
+            self._unexpected_page_message(
+                "Kijiji is still waiting for the email verification code. "
+                "Enter the code in the open Chrome window, then retry."
+            )
+        )
 
     async def _visible_login_error(self) -> str | None:
         page = self.page

@@ -319,7 +319,11 @@ def cmd_post(args: argparse.Namespace, db: Database, config: dict[str, Any]) -> 
         finally:
             await poster.close()
 
-    result = asyncio.run(run())
+    try:
+        result = asyncio.run(run())
+    except Exception as exc:
+        print(f"❌  Posting failed: {exc}")
+        return 1
 
     if result.get("success"):
         db.update_status(ad["id"], "posted", url=result.get("url"))

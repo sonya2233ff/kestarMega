@@ -123,7 +123,12 @@ def post_draft(db: Database, accounts: dict, dry_run: bool = False) -> int:
         finally:
             await poster.close()
 
-    result = asyncio.run(_post())
+    try:
+        result = asyncio.run(_post())
+    except Exception as exc:
+        db.update_status(ad["id"], "failed", error=str(exc))
+        logger.error("Failed to post ad #%d on %s: %s", ad["id"], platform, exc)
+        return 1
 
     if result.get("success"):
         db.update_status(
