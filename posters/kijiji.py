@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import shutil
@@ -14,6 +15,7 @@ from urllib.parse import urlparse
 from playwright.async_api import Locator, TimeoutError as PlaywrightTimeoutError
 
 from posters.base import BasePoster
+from posters.vision import VisionFallbackError, locate_control
 
 logger = logging.getLogger("poster.kijiji")
 
@@ -192,24 +194,57 @@ class KijijiPoster(BasePoster):
                 )
 
             await self._raise_if_challenge("before credentials")
-            email = await self._wait_for_login_field(
-                self.EMAIL_SELECTORS,
-                self.EMAIL_LABELS,
-                "email/username",
-            )
-            await email.fill(username)
+            try:
+                email = await self._wait_for_login_field(
+                    self.EMAIL_SELECTORS,
+                    self.EMAIL_LABELS,
+                    "email/username",
+                )
+                await email.fill(username)
+            except KijijiLoginError as exc:
+                if "could not find the email/username field" not in str(exc):
+                    raise
+                logger.info(
+                    "Kijiji email field selectors missed; asking local vision fallback"
+                )
+                try:
+                    await self._vision_fill("the Kijiji email or username field", username)
+                except VisionFallbackError as vision_exc:
+                    raise KijijiLoginError(str(vision_exc)) from vision_exc
             await self.random_delay(0.5, 1.5)
 
-            password_field = await self._wait_for_login_field(
-                self.PASSWORD_SELECTORS,
-                self.PASSWORD_LABELS,
-                "password",
-            )
-            await password_field.fill(password)
+            try:
+                password_field = await self._wait_for_login_field(
+                    self.PASSWORD_SELECTORS,
+                    self.PASSWORD_LABELS,
+                    "password",
+                )
+                await password_field.fill(password)
+            except KijijiLoginError as exc:
+                if "could not find the password field" not in str(exc):
+                    raise
+                logger.info(
+                    "Kijiji password field selectors missed; asking local vision fallback"
+                )
+                try:
+                    await self._vision_fill("the Kijiji password field", password)
+                except VisionFallbackError as vision_exc:
+                    raise KijijiLoginError(str(vision_exc)) from vision_exc
             await self.random_delay(0.5, 1.5)
 
-            submit = await self._wait_for_submit()
-            await submit.click()
+            try:
+                submit = await self._wait_for_submit()
+                await submit.click()
+            except KijijiLoginError as exc:
+                if "could not find the Sign in button" not in str(exc):
+                    raise
+                logger.info(
+                    "Kijiji Sign in button selectors missed; asking local vision fallback"
+                )
+                try:
+                    await self._vision_click("the Sign in button")
+                except VisionFallbackError as vision_exc:
+                    raise KijijiLoginError(str(vision_exc)) from vision_exc
             await self.random_delay(2.0, 4.0)
             await self._wait_for_login_result()
         except KijijiLoginError:
@@ -569,6 +604,99 @@ class KijijiPoster(BasePoster):
         # Identity provider or Kijiji hosts are expected during login.
         return True
 
+    async def _vision_locate(self, instruction: str) -> dict[str, Any]:
+        """Screenshot the current viewport and ask local Ollama where to act."""
+        page = self.page
+        if not page:
+            raise RuntimeError("Poster not started. Call start() first.")
+        screenshot = await page.screenshot(full_page=False, type="png")
+        viewport = page.viewport_size or {"width": 1280, "height": 720}
+        width = int(viewport.get("width") or 1280)
+        height = int(viewport.get("height") or 720)
+        return await asyncio.to_thread(
+            locate_control,
+            screenshot,
+            instruction,
+            width,
+            height,
+        )
+
+    async def _vision_click(self, instruction: str) -> None:
+        """Click a control using the local vision model after selectors fail."""
+        page = self.page
+        if not page:
+            raise RuntimeError("Poster not started. Call start() first.")
+        target = await self._vision_locate(instruction)
+        label = str(target.get("label") or "").strip()
+        if label:
+            for locator in (
+                page.get_by_role("button", name=re.compile(rf"^{re.escape(label)}$", re.I)),
+                page.get_by_role("link", name=re.compile(rf"^{re.escape(label)}$", re.I)),
+            ):
+                try:
+                    if await locator.count() and await locator.first.is_visible():
+                        await locator.first.click(timeout=3_000)
+                        await self.random_delay(0.4, 1.0)
+                        return
+                except Exception:
+                    continue
+        await page.mouse.click(int(target["x"]), int(target["y"]))
+        await self.random_delay(0.4, 1.0)
+
+    async def _vision_fill(self, instruction: str, value: str) -> None:
+        """Focus a field with local vision, then type the value with Playwright."""
+        page = self.page
+        if not page:
+            raise RuntimeError("Poster not started. Call start() first.")
+        target = await self._vision_locate(instruction)
+        await page.mouse.click(int(target["x"]), int(target["y"]))
+        await page.keyboard.press("Control+A")
+        await page.keyboard.type(value)
+        await self.random_delay(0.3, 0.8)
+
+    async def _location_already_set(self, address: str) -> bool:
+        page = self.page
+        if not page:
+            return False
+        city = self._city_key(address)
+        postal = self._postal_code_for_address(address).lower()
+        try:
+            body = (await page.locator("body").inner_text(timeout=2_000)).lower()
+        except Exception:
+            return False
+        if postal and postal in body:
+            return True
+        return bool(city) and city in body and "postal" not in body
+
+    async def _vision_set_location(self, address: str) -> None:
+        page = self.page
+        if not page:
+            raise RuntimeError("Poster not started. Call start() first.")
+        query = self._location_queries(address)[0]
+        await self._vision_fill(
+            "the location, postal code, or street address field",
+            query,
+        )
+        await self.random_delay(0.6, 1.2)
+        await self._vision_click("the first matching location suggestion")
+        logger.info("Filled Kijiji location with local vision using query %s", query)
+
+    async def _vision_upload_photos(self, prepared: list[Path]) -> bool:
+        page = self.page
+        if not page:
+            raise RuntimeError("Poster not started. Call start() first.")
+        try:
+            async with page.expect_file_chooser(timeout=8_000) as chooser_info:
+                await self._vision_click("the Select images or Add photos button")
+            chooser = await chooser_info.value
+            await chooser.set_files([str(path) for path in prepared])
+            return True
+        except VisionFallbackError:
+            raise
+        except Exception as exc:
+            logger.info("Local vision photo upload failed: %s", exc)
+            return False
+
     async def _click_if_visible(self, locator: Locator) -> bool:
         try:
             if await locator.count() == 0:
@@ -748,13 +876,21 @@ class KijijiPoster(BasePoster):
             # Some sessions land on the category tree without a title seed.
             if await self._category_option_visible("Services"):
                 return
-            raise RuntimeError(
-                self._unexpected_page_message(
-                    "Kijiji post-ad page did not show the Ad title field or category list."
-                )
+            logger.info(
+                "Kijiji Ad title selectors missed; asking local vision fallback"
             )
-        await field.click()
-        await field.fill(title)
+            try:
+                await self._vision_fill("the Ad title field", title)
+            except VisionFallbackError as exc:
+                raise RuntimeError(
+                    self._unexpected_page_message(
+                        "Kijiji post-ad page did not show the Ad title field or category list. "
+                        f"{exc}"
+                    )
+                ) from exc
+        else:
+            await field.click()
+            await field.fill(title)
         await self.random_delay(0.4, 1.0)
         next_btn = await self._first_visible(
             [
@@ -766,8 +902,10 @@ class KijijiPoster(BasePoster):
         )
         if next_btn is not None:
             await next_btn.click()
-        else:
+        elif field is not None:
             await field.press("Enter")
+        else:
+            await page.keyboard.press("Enter")
         await self.random_delay(1.0, 2.0)
 
     async def _category_option_visible(self, label: str) -> bool:
@@ -826,13 +964,21 @@ class KijijiPoster(BasePoster):
                 return
             option = await self._category_option(label)
             if option is None:
-                raise RuntimeError(
-                    self._unexpected_page_message(
-                        f'Kijiji did not offer category "{label}" '
-                        f'while walking {" > ".join(path[: index + 1])}.'
-                    )
+                logger.info(
+                    'Kijiji category selectors missed %r; asking local vision fallback',
+                    label,
                 )
-            await option.click()
+                try:
+                    await self._vision_click(f'the category button labeled "{label}"')
+                except VisionFallbackError as exc:
+                    raise RuntimeError(
+                        self._unexpected_page_message(
+                            f'Kijiji did not offer category "{label}" '
+                            f'while walking {" > ".join(path[: index + 1])}. {exc}'
+                        )
+                    ) from exc
+            else:
+                await option.click()
             await self.random_delay(0.8, 1.6)
         logger.info("Selected Kijiji category path: %s", " > ".join(path))
 
@@ -864,6 +1010,23 @@ class KijijiPoster(BasePoster):
             if await self._details_form_visible():
                 return
             await page.wait_for_timeout(500)
+        logger.info(
+            "Kijiji details form selectors missed; asking local vision fallback"
+        )
+        try:
+            await self._vision_click(
+                "the Next or Continue button that opens the ad details form"
+            )
+            await self.random_delay(1.0, 2.0)
+            if await self._details_form_visible():
+                return
+        except VisionFallbackError as exc:
+            raise RuntimeError(
+                self._unexpected_page_message(
+                    "Kijiji did not open the ad details form after category selection. "
+                    f"{exc}"
+                )
+            ) from exc
         raise RuntimeError(
             self._unexpected_page_message(
                 "Kijiji did not open the ad details form after category selection."
@@ -942,14 +1105,23 @@ class KijijiPoster(BasePoster):
             timeout_ms=12_000,
         )
         if description_field is None:
-            raise RuntimeError(
-                self._unexpected_page_message("Kijiji ad form has no description field.")
+            logger.info(
+                "Kijiji description selectors missed; asking local vision fallback"
             )
-        try:
-            await description_field.fill(description)
-        except Exception:
-            await description_field.click()
-            await page.keyboard.type(description)
+            try:
+                await self._vision_fill("the Description field", description)
+            except VisionFallbackError as exc:
+                raise RuntimeError(
+                    self._unexpected_page_message(
+                        f"Kijiji ad form has no description field. {exc}"
+                    )
+                ) from exc
+        else:
+            try:
+                await description_field.fill(description)
+            except Exception:
+                await description_field.click()
+                await page.keyboard.type(description)
         await self.random_delay(0.4, 1.0)
 
         await self._fill_price(ad_data.get("price"))
@@ -1073,8 +1245,21 @@ class KijijiPoster(BasePoster):
             timeout_ms=8_000,
         )
         if field is None:
-            logger.info("Kijiji location field already set or not shown")
-            return
+            if await self._location_already_set(address):
+                logger.info("Kijiji location field already set or not shown")
+                return
+            logger.info(
+                "Kijiji location selectors missed; asking local vision fallback"
+            )
+            try:
+                await self._vision_set_location(address)
+                return
+            except VisionFallbackError as exc:
+                raise RuntimeError(
+                    self._unexpected_page_message(
+                        f"Kijiji location field was not found for {address}. {exc}"
+                    )
+                ) from exc
 
         last_error = ""
         for query in self._location_queries(address):
@@ -1105,11 +1290,20 @@ class KijijiPoster(BasePoster):
             except Exception as exc:
                 last_error = str(exc)
                 continue
-        raise RuntimeError(
-            self._unexpected_page_message(
-                f"Kijiji location could not be set to {address}. {last_error}".strip()
-            )
+        logger.info(
+            "Kijiji location suggestion selectors missed; asking local vision fallback"
         )
+        try:
+            await self._vision_click("the first matching location suggestion")
+            await self.random_delay(0.4, 0.9)
+            logger.info("Clicked Kijiji location suggestion with local vision")
+            return
+        except VisionFallbackError as exc:
+            raise RuntimeError(
+                self._unexpected_page_message(
+                    f"Kijiji location could not be set to {address}. {last_error} {exc}".strip()
+                )
+            ) from exc
 
     def _existing_photo_files(self, ad_data: dict[str, Any]) -> list[Path]:
         found: list[Path] = []
@@ -1229,6 +1423,20 @@ class KijijiPoster(BasePoster):
                 logger.info("Kijiji file chooser upload failed: %s", exc)
 
         if not uploaded:
+            logger.info(
+                "Kijiji photo upload selectors missed; asking local vision fallback"
+            )
+            try:
+                uploaded = await self._vision_upload_photos(prepared)
+            except VisionFallbackError as exc:
+                raise RuntimeError(
+                    self._unexpected_page_message(
+                        "Kijiji photo upload control was not found, so listing photos "
+                        f"were not added. {exc}"
+                    )
+                ) from exc
+
+        if not uploaded:
             raise RuntimeError(
                 self._unexpected_page_message(
                     "Kijiji photo upload control was not found, so listing photos were not added."
@@ -1273,11 +1481,21 @@ class KijijiPoster(BasePoster):
             timeout_ms=8_000,
         )
         if button is None:
-            raise RuntimeError(
-                self._unexpected_page_message("Kijiji Post Your Ad button was not found.")
+            logger.info(
+                "Kijiji Post Your Ad selectors missed; asking local vision fallback"
             )
-        logger.info("Submitting Kijiji ad")
-        await button.click()
+            try:
+                await self._vision_click("the Post Your Ad button")
+            except VisionFallbackError as exc:
+                raise RuntimeError(
+                    self._unexpected_page_message(
+                        f"Kijiji Post Your Ad button was not found. {exc}"
+                    )
+                ) from exc
+            logger.info("Submitting Kijiji ad via local vision fallback")
+        else:
+            logger.info("Submitting Kijiji ad")
+            await button.click()
         await self.random_delay(2, 4)
         await self._finish_free_checkout_if_needed()
 
