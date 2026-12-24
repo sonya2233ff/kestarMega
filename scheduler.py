@@ -42,6 +42,7 @@ logger = logging.getLogger("scheduler")
 
 DEFAULT_CONFIG = ROOT / "config.yaml"
 DEFAULT_ACCOUNTS = ROOT / "accounts.yaml"
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -72,6 +73,38 @@ def is_active_hours(start_str: str, end_str: str) -> bool:
         return now >= start or now <= end
 
 
+def _photo_paths_for_ad(ad: dict[str, Any]) -> list[str]:
+    """Return existing photo files for an ad, falling back to the category folder."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in ad.get("photo_paths") or []:
+        path = Path(str(raw))
+        if not path.is_absolute():
+            path = ROOT / path
+        if path.is_file():
+            resolved = str(path.resolve())
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
+    if found:
+        return found
+
+    category = str(ad.get("category") or "").strip().lower()
+    folders = []
+    if category:
+        folders.append(ROOT / "images" / category)
+    folders.append(ROOT / "images" / "general")
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+                found.append(str(path.resolve()))
+        if found:
+            break
+    return found
+
+
 def post_draft(db: Database, accounts: dict, dry_run: bool = False) -> int:
     """Fetch one draft ad and post it. Returns 0 on success, 1 on failure."""
     ad = db.get_draft_post()
@@ -93,14 +126,18 @@ def post_draft(db: Database, accounts: dict, dry_run: bool = False) -> int:
         db.update_status(ad["id"], "failed", error=f"Incomplete credentials for {platform}")
         return 1
 
+    location = str(ad.get("location") or "").strip() or "Vaughan, ON"
+    photo_paths = _photo_paths_for_ad(ad)
     ad_data = {
         "category": ad.get("category", ""),
         "title": ad.get("title", ""),
         "description": ad.get("description", ""),
-        "city": ad.get("location", "").replace(", ON", ""),
+        "city": location.replace(", ON", "").strip() or "Vaughan",
+        "location": location,
+        "address": location,
         "price": ad.get("price"),
-        "phone": ad.get("phone", "647-770-4820"),
-        "photo_paths": ad.get("photo_paths") or [],
+        "phone": ad.get("phone") or "647-770-4820",
+        "photo_paths": photo_paths,
     }
 
     if platform == "kijiji":

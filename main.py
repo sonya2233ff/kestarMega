@@ -305,14 +305,18 @@ def cmd_post(args: argparse.Namespace, db: Database, config: dict[str, Any]) -> 
         try:
             await poster.start()
             await poster.login(username, password)
+            location = str(ad.get("location") or "").strip() or "Vaughan, ON"
+            photo_paths = _photo_paths_for_ad(ad, config)
             ad_data = {
                 "category": ad.get("category", ""),
                 "title": ad.get("title", ""),
                 "description": ad.get("description", ""),
-                "city": ad.get("location", "").replace(", ON", ""),
+                "city": location.replace(", ON", "").strip() or "Vaughan",
+                "location": location,
+                "address": location,
                 "price": ad.get("price"),
-                "phone": ad.get("phone", "647-770-4820"),
-                "photo_paths": ad.get("photo_paths") or [],
+                "phone": ad.get("phone") or config.get("business", {}).get("phone") or "647-770-4820",
+                "photo_paths": photo_paths,
             }
             result = await poster.create_ad(ad_data)
             return result
@@ -364,7 +368,50 @@ def _print_ad(ad_id: int, ad: dict[str, Any]) -> None:
 
 def _store_generated_ad(db: Database, ad: dict[str, Any]) -> int:
     """Insert a generated ad dict into the database and return its id."""
-    return db.add_ad(ad)
+    payload = dict(ad)
+    payload["photo_paths"] = ad.get("photo_paths") or ad.get("images") or []
+    return db.add_ad(payload)
+
+
+def _photo_paths_for_ad(ad: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    """Return existing photo files for an ad, falling back to the category folder."""
+    candidates = list(ad.get("photo_paths") or [])
+    existing = _existing_files(candidates)
+    if existing:
+        return existing
+    category = str(ad.get("category") or "").strip().lower()
+    images_root = Path(config.get("images_path") or (ROOT / "images"))
+    folders = [images_root / category] if category else []
+    folders.append(images_root / "general")
+    found: list[str] = []
+    seen: set[str] = set()
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.iterdir()):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}:
+                continue
+            resolved = str(path.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            found.append(resolved)
+        if found:
+            break
+    return found
+
+
+def _existing_files(paths: list[Any]) -> list[str]:
+    found: list[str] = []
+    for raw in paths:
+        path = Path(str(raw))
+        if not path.is_absolute():
+            path = ROOT / path
+        if path.is_file():
+            found.append(str(path.resolve()))
+    return found
 
 
 # ------------------------------------------------------------------

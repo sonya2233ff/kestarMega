@@ -108,7 +108,7 @@ class Database:
     def add_ad(self, ad: dict[str, Any]) -> int:
         """Insert a new ad and return its id."""
         now = utc_now()
-        photos = ad.get("photo_paths") or []
+        photos = ad.get("photo_paths") or ad.get("images") or []
         with self.connect() as conn:
             cursor = conn.execute(
                 """

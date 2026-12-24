@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -69,6 +73,30 @@ class KijijiPoster(BasePoster):
         "burlington": 1700272,
         "milton": 1700272,
         "hamilton": 1700272,
+    }
+    PLACEHOLDER_ADDRESS = "Vaughan, ON"
+    DEFAULT_POSTAL_CODE = "L4K"
+    PHOTO_LIMIT = 10
+    NATIVE_PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp"}
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+    # Kijiji posting location needs a postal code or street address, not a bare city.
+    CITY_POSTAL_CODES: dict[str, str] = {
+        "vaughan": "L4K",
+        "woodbridge": "L4H",
+        "maple": "L6A",
+        "kleinburg": "L0J",
+        "richmond hill": "L4C",
+        "thornhill": "L4J",
+        "toronto": "M5V",
+        "north york": "M2N",
+        "scarborough": "M1P",
+        "etobicoke": "M9C",
+        "mississauga": "L5B",
+        "brampton": "L6Y",
+        "oakville": "L6H",
+        "burlington": "L7L",
+        "milton": "L9T",
+        "hamilton": "L8P",
     }
 
     EMAIL_SELECTORS = (
@@ -573,10 +601,13 @@ class KijijiPoster(BasePoster):
             title       – ad headline
             description – ad body text
             city        – location, e.g. "Vaughan"
+            location    – full location string, e.g. "Vaughan, ON"
+            address     – optional street address
             price       – numeric or None / "0" for no-price listings
             phone       – contact number (default 647-770-4820)
             photo_paths – list of file paths to upload
         """
+        self._converted_photo_dir: Path | None = None
         try:
             if not self.page:
                 raise RuntimeError("Poster not started. Call start() first.")
@@ -588,18 +619,19 @@ class KijijiPoster(BasePoster):
             if len(description) < 10:
                 raise RuntimeError("Kijiji descriptions need at least 10 characters.")
 
+            address = self._listing_address(ad_data)
             await self.page.goto(self.POST_AD_URL, wait_until="domcontentloaded")
             await self.random_delay(2, 4)
             await self._dismiss_consent()
             await self._raise_if_login_required()
-            await self._ensure_site_location(str(ad_data.get("city") or "Vaughan"))
+            await self._ensure_site_location(address)
 
             # Kijiji's category page is title-first: Ad title, Next, then a
             # button tree. There is no combobox named Category.
             await self._enter_seed_title(title)
             await self._choose_service_category(str(ad_data.get("category") or ""))
             await self._open_details_form()
-            await self._fill_details_form(ad_data, title, description)
+            await self._fill_details_form(ad_data, title, description, address)
 
             if self.dry_run:
                 await self.screenshot("kijiji_dry_run")
@@ -607,10 +639,7 @@ class KijijiPoster(BasePoster):
                 return {"success": True, "url": None, "dry_run": True}
 
             await self._submit_ad()
-            await self.page.wait_for_load_state("domcontentloaded")
-            await self.random_delay(3, 5)
-
-            post_url = self.page.url if "kijiji.ca/v-" in self.page.url else None
+            post_url = await self._wait_for_post_result()
             logger.info("Ad posted on Kijiji: %s", post_url or "(URL unknown)")
             return {"success": True, "url": post_url, "dry_run": False}
 
@@ -618,6 +647,10 @@ class KijijiPoster(BasePoster):
             logger.error("Kijiji posting failed: %s", exc)
             await self._safe_screenshot("kijiji_error")
             return {"success": False, "url": None, "error": str(exc)}
+        finally:
+            if self._converted_photo_dir is not None:
+                shutil.rmtree(self._converted_photo_dir, ignore_errors=True)
+                self._converted_photo_dir = None
 
     def _clip_title(self, title: str) -> str:
         if len(title) <= self.TITLE_MAX_LEN:
@@ -872,7 +905,8 @@ class KijijiPoster(BasePoster):
         ad_data: dict[str, Any],
         title: str,
         description: str,
-    ) -> None:
+        address: str,
+    ) -> Path | None:
         page = self.page
         assert page is not None
 
@@ -919,16 +953,9 @@ class KijijiPoster(BasePoster):
         await self.random_delay(0.4, 1.0)
 
         await self._fill_price(ad_data.get("price"))
-        await self._fill_location(str(ad_data.get("city") or "Vaughan"))
+        await self._fill_location(address)
         await self._fill_phone(str(ad_data.get("phone") or "647-770-4820"))
-
-        photos = ad_data.get("photo_paths") or []
-        if photos:
-            file_input = page.locator('input[type="file"]')
-            if await file_input.count():
-                await self.upload_files('input[type="file"]', photos)
-            else:
-                logger.warning("Kijiji photo input was not found; continuing without photos")
+        return await self._upload_photos(ad_data)
 
     async def _fill_price(self, price: Any) -> None:
         page = self.page
@@ -964,9 +991,73 @@ class KijijiPoster(BasePoster):
             await contact.click()
             await self.random_delay(0.3, 0.8)
 
-    async def _fill_location(self, city: str) -> None:
+    def _listing_address(self, ad_data: dict[str, Any]) -> str:
+        """Return the ad address, or Vaughan, ON when the listing has none."""
+        for key in ("address", "location", "city"):
+            value = str(ad_data.get(key) or "").strip()
+            if value:
+                return self._normalize_address(value)
+        logger.info("Ad has no address; using placeholder %s", self.PLACEHOLDER_ADDRESS)
+        return self.PLACEHOLDER_ADDRESS
+
+    def _normalize_address(self, value: str) -> str:
+        text = re.sub(r"\s+", " ", value).strip(" ,")
+        if not text:
+            return self.PLACEHOLDER_ADDRESS
+        if re.search(r"\bON\b", text, re.I) or "," in text:
+            return text
+        return f"{text}, ON"
+
+    def _city_key(self, address: str) -> str:
+        text = address.strip().lower()
+        text = re.sub(r"\b[a-z]\d[a-z](?:\s*\d[a-z]\d)?\b", " ", text)
+        text = text.replace(", on", " ").replace(" ontario", " ")
+        text = re.sub(r"[^a-z\s]", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
+
+    def _postal_code_for_address(self, address: str) -> str:
+        match = re.search(r"\b([A-Za-z]\d[A-Za-z])(?:\s*\d[A-Za-z]\d)?\b", address)
+        if match:
+            return match.group(1).upper()
+        city = self._city_key(address)
+        if city in self.CITY_POSTAL_CODES:
+            return self.CITY_POSTAL_CODES[city]
+        for name, postal in self.CITY_POSTAL_CODES.items():
+            if name in city or city in name:
+                return postal
+        return self.DEFAULT_POSTAL_CODE
+
+    def _location_queries(self, address: str) -> list[str]:
+        normalized = self._normalize_address(address)
+        postal = self._postal_code_for_address(normalized)
+        queries = [
+            f"{postal} {normalized}",
+            normalized,
+            postal,
+        ]
+        seen: set[str] = set()
+        unique: list[str] = []
+        for query in queries:
+            key = query.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                unique.append(query.strip())
+        return unique
+
+    async def _fill_location(self, address: str) -> None:
         page = self.page
         assert page is not None
+        change = await self._first_visible(
+            [
+                page.get_by_role("button", name=re.compile(r"change( my)? location", re.I)),
+                page.locator("#FESLocationModuleWrapper").get_by_role("button", name=re.compile(r"change", re.I)),
+            ],
+            timeout_ms=1_500,
+        )
+        if change is not None:
+            await change.click()
+            await self.random_delay(0.4, 0.9)
+
         field = await self._first_visible(
             [
                 page.locator("#location"),
@@ -974,31 +1065,179 @@ class KijijiPoster(BasePoster):
                 page.locator('input[name="location"]'),
                 page.locator('input[name="city"]'),
                 page.locator('input[placeholder*="postal" i]'),
-                page.get_by_label(re.compile(r"location|postal|city", re.I)),
-                page.get_by_role("textbox", name=re.compile(r"location|postal|city", re.I)),
+                page.locator('input[placeholder*="address" i]'),
+                page.get_by_label(re.compile(r"location|postal|city|address", re.I)),
+                page.get_by_role("textbox", name=re.compile(r"location|postal|city|address", re.I)),
+                page.get_by_placeholder(re.compile(r"postal|street address|location", re.I)),
             ],
-            timeout_ms=5_000,
+            timeout_ms=8_000,
         )
         if field is None:
             logger.info("Kijiji location field already set or not shown")
             return
-        query = city.replace(", ON", "").strip() or "Vaughan"
-        await field.click()
-        await field.fill("")
-        await field.press_sequentially(query, delay=40)
-        await self.random_delay(0.6, 1.2)
-        suggestion = await self._first_visible(
+
+        last_error = ""
+        for query in self._location_queries(address):
+            try:
+                await field.click()
+                await field.fill("")
+                await field.press_sequentially(query, delay=40)
+                await self.random_delay(0.6, 1.2)
+                suggestion = await self._first_visible(
+                    [
+                        page.get_by_role("option").filter(
+                            has_text=re.compile(re.escape(self._city_key(address) or "vaughan"), re.I)
+                        ),
+                        page.get_by_role("option"),
+                        page.locator('div[id^="LocationSelector-item"]'),
+                        page.locator('ul[role="listbox"] li'),
+                        page.locator('[role="listbox"] [role="option"]'),
+                    ],
+                    timeout_ms=4_000,
+                )
+                if suggestion is None:
+                    last_error = f"no suggestion for {query!r}"
+                    continue
+                await suggestion.click()
+                await self.random_delay(0.4, 0.9)
+                logger.info("Filled Kijiji location with %s using query %s", address, query)
+                return
+            except Exception as exc:
+                last_error = str(exc)
+                continue
+        raise RuntimeError(
+            self._unexpected_page_message(
+                f"Kijiji location could not be set to {address}. {last_error}".strip()
+            )
+        )
+
+    def _existing_photo_files(self, ad_data: dict[str, Any]) -> list[Path]:
+        found: list[Path] = []
+        seen: set[str] = set()
+        for raw in ad_data.get("photo_paths") or []:
+            path = Path(str(raw))
+            if not path.is_absolute():
+                path = self.REPO_ROOT / path
+            if not path.is_file():
+                continue
+            resolved = str(path.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            found.append(path.resolve())
+        if found:
+            return found[: self.PHOTO_LIMIT]
+
+        category = str(ad_data.get("category") or "").strip().lower()
+        folders = []
+        if category:
+            folders.append(self.REPO_ROOT / "images" / category)
+        folders.append(self.REPO_ROOT / "images" / "general")
+        for folder in folders:
+            if not folder.is_dir():
+                continue
+            for path in sorted(folder.iterdir()):
+                if path.is_file() and path.suffix.lower() in {
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                    ".webp",
+                    ".gif",
+                    ".bmp",
+                }:
+                    found.append(path.resolve())
+            if found:
+                break
+        return found[: self.PHOTO_LIMIT]
+
+    def _prepare_kijiji_photos(self, photos: list[Path]) -> tuple[list[Path], Path | None]:
+        """Convert WebP and other unsupported files to JPEG for Kijiji upload."""
+        prepared: list[Path] = []
+        converted_dir: Path | None = None
+        for photo in photos:
+            suffix = photo.suffix.lower()
+            if suffix in self.NATIVE_PHOTO_EXTS:
+                prepared.append(photo)
+                continue
+            if converted_dir is None:
+                converted_dir = Path(tempfile.mkdtemp(prefix="kijiji-photos-"))
+            dest = converted_dir / f"{photo.stem}.jpg"
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(photo),
+                        "-q:v",
+                        "3",
+                        str(dest),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+            except (OSError, subprocess.CalledProcessError) as exc:
+                logger.warning("Could not convert %s for Kijiji upload: %s", photo, exc)
+                continue
+            if dest.is_file():
+                prepared.append(dest)
+        return prepared, converted_dir
+
+    async def _upload_photos(self, ad_data: dict[str, Any]) -> Path | None:
+        page = self.page
+        assert page is not None
+        photos = self._existing_photo_files(ad_data)
+        if not photos:
+            logger.info("No photo files exist for this ad; continuing without photos")
+            return None
+
+        prepared, converted_dir = self._prepare_kijiji_photos(photos)
+        self._converted_photo_dir = converted_dir
+        if not prepared:
+            logger.warning("Photo files were found but none could be prepared for Kijiji upload")
+            return converted_dir
+
+        select_btn = await self._first_visible(
             [
-                page.get_by_role("option").filter(has_text=re.compile(re.escape(query), re.I)),
-                page.locator('div[id^="LocationSelector-item"]'),
-                page.locator('ul[role="listbox"] li'),
-                page.get_by_role("option"),
+                page.get_by_role("button", name=re.compile(r"select images|add photos|upload photos", re.I)),
+                page.locator("#ImageUploadButton"),
+                page.get_by_text(re.compile(r"^select images$", re.I)),
+                page.locator('[aria-label*="photo" i], [aria-label*="image" i]'),
             ],
             timeout_ms=4_000,
         )
-        if suggestion is not None:
-            await suggestion.click()
-            await self.random_delay(0.4, 0.9)
+
+        uploaded = False
+        file_input = page.locator(
+            'input[type="file"], #FileUploadInput, input[accept*="image" i]'
+        )
+        try:
+            if await file_input.count():
+                await file_input.first.set_input_files([str(path) for path in prepared])
+                uploaded = True
+        except Exception as exc:
+            logger.info("Direct Kijiji file input upload failed: %s", exc)
+
+        if not uploaded and select_btn is not None:
+            try:
+                async with page.expect_file_chooser(timeout=5_000) as chooser_info:
+                    await select_btn.click()
+                chooser = await chooser_info.value
+                await chooser.set_files([str(path) for path in prepared])
+                uploaded = True
+            except Exception as exc:
+                logger.info("Kijiji file chooser upload failed: %s", exc)
+
+        if not uploaded:
+            raise RuntimeError(
+                self._unexpected_page_message(
+                    "Kijiji photo upload control was not found, so listing photos were not added."
+                )
+            )
+
+        await self.random_delay(2.0, 4.0)
+        logger.info("Uploaded %d photo(s) to the Kijiji listing", len(prepared))
+        return converted_dir
 
     async def _fill_phone(self, phone: str) -> None:
         page = self.page
@@ -1029,6 +1268,7 @@ class KijijiPoster(BasePoster):
                 page.locator('[data-testid="checkout-post-btn"]'),
                 page.locator('button[data-testid="post-ad-button"]'),
                 page.get_by_role("button", name=re.compile(r"^post ad$", re.I)),
+                page.get_by_role("button", name=re.compile(r"checkout & post", re.I)),
             ],
             timeout_ms=8_000,
         )
@@ -1036,5 +1276,112 @@ class KijijiPoster(BasePoster):
             raise RuntimeError(
                 self._unexpected_page_message("Kijiji Post Your Ad button was not found.")
             )
+        logger.info("Submitting Kijiji ad")
         await button.click()
         await self.random_delay(2, 4)
+        await self._finish_free_checkout_if_needed()
+
+    async def _finish_free_checkout_if_needed(self) -> None:
+        """Services ads can show a free package step after Post Your Ad."""
+        page = self.page
+        assert page is not None
+        if await self._looks_posted():
+            return
+        await self._choose_free_package_if_needed()
+        checkout = await self._first_visible(
+            [
+                page.locator('[data-testid="checkout-post-btn"]'),
+                page.get_by_role("button", name=re.compile(r"checkout & post", re.I)),
+                page.locator('[data-testid="package-0-bottom-select"]').filter(
+                    has_text=re.compile(r"free", re.I)
+                ),
+            ],
+            timeout_ms=4_000,
+        )
+        if checkout is None:
+            return
+        label = ""
+        try:
+            label = (await checkout.inner_text()).strip()
+        except Exception:
+            pass
+        if re.search(r"pay|purchase|buy now|credit", label, re.I):
+            logger.info("Skipping paid Kijiji checkout control: %s", label)
+            return
+        logger.info("Confirming Kijiji free listing checkout")
+        await checkout.click()
+        await self.random_delay(2, 4)
+
+    async def _looks_posted(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        url = page.url.lower()
+        if "kijiji.ca/v-" in url or "/m-my-ads" in url or "p-ad-submitted" in url:
+            return True
+        try:
+            body = (await page.locator("body").inner_text(timeout=2_000)).lower()
+        except Exception:
+            return False
+        return any(
+            phrase in body
+            for phrase in (
+                "your ad has been posted",
+                "your listing is now live",
+                "successfully posted",
+                "your ad is now live",
+            )
+        )
+
+    async def _visible_post_error(self) -> str | None:
+        page = self.page
+        if not page:
+            return None
+        try:
+            body = await page.locator("body").inner_text(timeout=2_000)
+        except Exception:
+            return None
+        patterns = (
+            r"please enter a valid postal code[^.]*",
+            r"please enter a valid postal code or street address[^.]*",
+            r"location not found[^.]*",
+            r"your description must include at least 10 characters",
+            r"please enter a title",
+            r"sorry, something went wrong",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, body, re.I)
+            if match:
+                return match.group(0)[:240]
+        return None
+
+    async def _wait_for_post_result(self) -> str | None:
+        page = self.page
+        assert page is not None
+        elapsed = 0
+        step = 500
+        checkout_retried = False
+        while elapsed <= 25_000:
+            if await self._looks_posted():
+                url = page.url
+                return url if "kijiji.ca" in url else None
+            error_text = await self._visible_post_error()
+            if error_text and ("p-post-ad" in page.url or "p-select-category" in page.url):
+                raise RuntimeError(
+                    self._unexpected_page_message(
+                        f"Kijiji rejected the ad form: {error_text}"
+                    )
+                )
+            if not checkout_retried:
+                await self._finish_free_checkout_if_needed()
+                checkout_retried = True
+            await page.wait_for_timeout(step)
+            elapsed += step
+
+        if await self._looks_posted():
+            return page.url
+        raise RuntimeError(
+            self._unexpected_page_message(
+                "Kijiji did not confirm that the ad was published."
+            )
+        )
