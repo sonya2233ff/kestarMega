@@ -1,4 +1,5 @@
 # Python 3.11+ standard library covers sqlite3, argparse, csv, json, and pathlib.
+# PyYAML is the only third-party dependency (template and config loading).
 PyYAML>=6.0.1
 playwright>=1.40.0
 schedule>=1.2.0

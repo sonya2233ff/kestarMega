@@ -1,7 +1,9 @@
+# Platform credentials for automated ad posting.
+# WARNING: Keep this file secure! Add to .gitignore if not already.
 accounts:
   kijiji:
-    username: ""
-    password: ""
+    username: ""       # your Kijiji email
+    password: ""       # your Kijiji password
   facebook:
-    username: ""
-    password: ""
+    username: ""       # your Facebook email/phone
+    password: ""       # your Facebook password

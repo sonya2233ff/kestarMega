@@ -12,7 +12,6 @@ posts_today.csv
 export_*.csv
 export_*.json
 export_*.txt
-scheduler.log
-kijiji_*.png
-facebook_*.png
-debug_*.png
+accounts.yaml
+*.png
+poster.log

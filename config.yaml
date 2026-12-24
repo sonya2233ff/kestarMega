@@ -36,6 +36,7 @@ settings:
   default_platform: "manual"
   default_location: "Vaughan, ON"
 
+# --- Scheduler settings for automated posting ---
 schedule:
   posts_per_day: 4
   interval_minutes: 240
