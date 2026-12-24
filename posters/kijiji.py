@@ -24,6 +24,10 @@ class KijijiLoginError(RuntimeError):
     """Raised when Kijiji sign-in cannot complete."""
 
 
+class KijijiPaymentRequiredError(RuntimeError):
+    """Raised when Kijiji requires payment after a category choice."""
+
+
 class KijijiPoster(BasePoster):
     """Post ads to Kijiji Canada via browser automation."""
 
@@ -33,6 +37,7 @@ class KijijiPoster(BasePoster):
     # /p-ad.html currently 404s. Kijiji's Post Ad button opens this category page.
     POST_AD_URL = "https://www.kijiji.ca/p-select-category.html"
     MANUAL_VERIFY_TIMEOUT_MS = 180_000
+    MANUAL_CATEGORY_TIMEOUT_MS = 600_000
     TITLE_MAX_LEN = 64
     DEFAULT_LOCATION_ID = 1700274  # Markham / York Region, covers Vaughan
     DEFAULT_LOCATION_URL = "https://www.kijiji.ca/b-markham-york-region/l1700274"
@@ -165,6 +170,41 @@ class KijijiPoster(BasePoster):
         r"email code",
         re.I,
     )
+    PAYMENT_URL_TOKENS = (
+        "payment",
+        "billing",
+        "purchase",
+        "checkout",
+        "paywall",
+    )
+    PAYMENT_TEXT = re.compile(
+        r"payment required|"
+        r"enter (?:your )?(?:payment|card)|"
+        r"credit card|"
+        r"card number|"
+        r"pay now|"
+        r"pay \$|"
+        r"complete (?:your )?payment|"
+        r"purchase (?:this|a) (?:listing|package|ad)|"
+        r"this category requires|"
+        r"paid listing|"
+        r"billing information|"
+        r"add a payment method",
+        re.I,
+    )
+    PAID_CONTROL_TEXT = re.compile(
+        r"pay now|pay \$|purchase|complete payment|place order|buy now|credit card",
+        re.I,
+    )
+
+    def __init__(
+        self,
+        headless: bool = True,
+        dry_run: bool = False,
+        choose_category: bool = False,
+    ) -> None:
+        super().__init__(headless=headless, dry_run=dry_run)
+        self.choose_category = choose_category
 
     async def login(self, username: str, password: str) -> None:
         """Log in to Kijiji with the given credentials."""
@@ -757,8 +797,14 @@ class KijijiPoster(BasePoster):
             # Kijiji's category page is title-first: Ad title, Next, then a
             # button tree. There is no combobox named Category.
             await self._enter_seed_title(title)
-            await self._choose_service_category(str(ad_data.get("category") or ""))
+            if self.choose_category:
+                await self._wait_for_operator_category()
+                await self._raise_if_payment_required("after the operator chose a category")
+            else:
+                await self._choose_service_category(str(ad_data.get("category") or ""))
             await self._open_details_form()
+            if self.choose_category:
+                await self._raise_if_payment_required("after the operator chose a category")
             await self._fill_details_form(ad_data, title, description, address)
 
             if self.dry_run:
@@ -771,6 +817,15 @@ class KijijiPoster(BasePoster):
             logger.info("Ad posted on Kijiji: %s", post_url or "(URL unknown)")
             return {"success": True, "url": post_url, "dry_run": False}
 
+        except KijijiPaymentRequiredError as exc:
+            logger.error("Kijiji posting stopped: %s", exc)
+            await self._safe_screenshot("kijiji_payment_required")
+            return {
+                "success": False,
+                "url": None,
+                "error": str(exc),
+                "payment_required": True,
+            }
         except Exception as exc:
             logger.error("Kijiji posting failed: %s", exc)
             await self._safe_screenshot("kijiji_error")
@@ -982,6 +1037,202 @@ class KijijiPoster(BasePoster):
             await self.random_delay(0.8, 1.6)
         logger.info("Selected Kijiji category path: %s", " > ".join(path))
 
+    async def _wait_for_operator_category(self) -> None:
+        """Pause until the operator picks a Kijiji category in the open Chrome window."""
+        page = self.page
+        assert page is not None
+        if await self._details_form_visible():
+            logger.info("Kijiji details form already open; skipping the category pause")
+            return
+        if await self._payment_required():
+            await self._raise_if_payment_required("on the Kijiji posting page")
+
+        message = (
+            "Paused for Kijiji category choice. "
+            "Select the category in the already-open Chrome window. "
+            "Posting will continue after the category is chosen."
+        )
+        logger.info(message)
+        print(message, flush=True)
+
+        elapsed = 0
+        step = 1_000
+        while elapsed <= self.MANUAL_CATEGORY_TIMEOUT_MS:
+            if await self._payment_required():
+                await self._raise_if_payment_required("after the operator chose a category")
+            if await self._operator_category_chosen():
+                logger.info("Operator chose a Kijiji category; continuing")
+                print("Category selected. Continuing Kijiji posting.", flush=True)
+                return
+            await page.wait_for_timeout(step)
+            elapsed += step
+
+        raise RuntimeError(
+            self._unexpected_page_message(
+                "Kijiji is still waiting for a category. "
+                "Select it in the open Chrome window, then retry."
+            )
+        )
+
+    async def _operator_category_chosen(self) -> bool:
+        """True once the category picker is gone and posting can continue."""
+        if await self._details_form_visible():
+            return True
+        if await self._package_step_visible():
+            return True
+        if await self._category_picker_visible():
+            return False
+        page = self.page
+        if not page:
+            return False
+        url = page.url.lower()
+        if "p-post-ad" in url:
+            return True
+        return False
+
+    async def _category_picker_visible(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        if await self._details_form_visible():
+            return False
+        url = page.url.lower()
+        if "p-select-category" in url:
+            return True
+        for label in ("Services", "Buy & Sell", "Real Estate", "Jobs"):
+            if await self._quick_category_option_visible(label):
+                return True
+        manual = page.get_by_text(re.compile(r"manually select a category|select a category", re.I))
+        return await self._quick_visible(manual)
+
+    async def _quick_category_option_visible(self, label: str) -> bool:
+        page = self.page
+        if not page:
+            return False
+        pattern = re.compile(rf"^{re.escape(label)}$", re.I)
+        return await self._quick_visible(page.get_by_role("button", name=pattern)) or await self._quick_visible(
+            page.get_by_role("link", name=pattern)
+        )
+
+    async def _quick_visible(self, locator: Locator) -> bool:
+        try:
+            if await locator.count() == 0:
+                return False
+            return await locator.first.is_visible()
+        except Exception:
+            return False
+
+    async def _package_step_visible(self) -> bool:
+        page = self.page
+        if not page or await self._details_form_visible():
+            return False
+        free = page.get_by_role(
+            "button",
+            name=re.compile(r"free listing|post for free|^free$", re.I),
+        )
+        if await self._quick_visible(free):
+            return True
+        package = page.locator('[data-testid^="package-"]')
+        if await self._quick_visible(package):
+            return True
+        paid = page.get_by_role("button", name=re.compile(r"\$\s*\d|featured|urgent", re.I))
+        return await self._quick_visible(paid)
+
+    async def _free_listing_visible(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        candidates = [
+            page.get_by_role("button", name=re.compile(r"free listing|post for free|^free$", re.I)),
+            page.get_by_role("radio", name=re.compile(r"free", re.I)),
+            page.locator('label:has-text("Free")'),
+            page.locator('[data-testid="package-0-bottom-select"]').filter(
+                has_text=re.compile(r"free", re.I)
+            ),
+        ]
+        for locator in candidates:
+            if await self._quick_visible(locator):
+                return True
+        return False
+
+    async def _payment_required(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        if await self._looks_posted():
+            return False
+
+        url = page.url.lower()
+        if any(token in url for token in self.PAYMENT_URL_TOKENS):
+            if await self._free_listing_visible():
+                return False
+            if "checkout" in url and await self._free_checkout_visible():
+                return False
+            return True
+
+        if await self._card_fields_visible():
+            return True
+
+        try:
+            body = await page.locator("body").inner_text(timeout=2_000)
+        except Exception:
+            body = ""
+        if self.PAYMENT_TEXT.search(body) and not await self._free_listing_visible():
+            pay_button = page.get_by_role("button", name=self.PAID_CONTROL_TEXT)
+            if await self._quick_visible(pay_button) or not await self._details_form_visible():
+                return True
+
+        if await self._details_form_visible():
+            return False
+
+        if await self._package_step_visible() and not await self._free_listing_visible():
+            paid = page.get_by_role(
+                "button",
+                name=re.compile(r"pay|purchase|buy|\$\s*\d|featured|urgent", re.I),
+            )
+            if await self._quick_visible(paid):
+                return True
+        return False
+
+    async def _card_fields_visible(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        fields = page.locator(
+            'input[autocomplete="cc-number"], '
+            'input[name*="cardNumber" i], '
+            'input[name*="card-number" i], '
+            'input[id*="cardNumber" i], '
+            'iframe[title*="card" i], '
+            'iframe[name*="card" i]'
+        )
+        return await self._quick_visible(fields)
+
+    async def _free_checkout_visible(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        checkout = page.get_by_role("button", name=re.compile(r"checkout & post", re.I))
+        if not await self._quick_visible(checkout):
+            checkout = page.locator('[data-testid="checkout-post-btn"]')
+            if not await self._quick_visible(checkout):
+                return False
+        try:
+            label = (await checkout.first.inner_text()).strip()
+        except Exception:
+            label = ""
+        return not self.PAID_CONTROL_TEXT.search(label)
+
+    async def _raise_if_payment_required(self, when: str) -> None:
+        if not await self._payment_required():
+            return
+        raise KijijiPaymentRequiredError(
+            self._unexpected_page_message(
+                f"Kijiji requires payment {when}. "
+                "Posting stopped because payment is required. Payment was not submitted."
+            )
+        )
+
     async def _details_form_visible(self) -> bool:
         page = self.page
         if not page:
@@ -1004,11 +1255,17 @@ class KijijiPoster(BasePoster):
         assert page is not None
         if await self._details_form_visible():
             return
+        if self.choose_category:
+            await self._raise_if_payment_required("after the operator chose a category")
         # Services can show a free vs paid visibility step before the form.
         await self._choose_free_package_if_needed()
+        if self.choose_category:
+            await self._raise_if_payment_required("after the operator chose a category")
         for _ in range(20):
             if await self._details_form_visible():
                 return
+            if self.choose_category:
+                await self._raise_if_payment_required("after the operator chose a category")
             await page.wait_for_timeout(500)
         logger.info(
             "Kijiji details form selectors missed; asking local vision fallback"
@@ -1481,6 +1738,8 @@ class KijijiPoster(BasePoster):
             timeout_ms=8_000,
         )
         if button is None:
+            if self.choose_category:
+                await self._raise_if_payment_required("before submit")
             logger.info(
                 "Kijiji Post Your Ad selectors missed; asking local vision fallback"
             )
@@ -1494,9 +1753,23 @@ class KijijiPoster(BasePoster):
                 ) from exc
             logger.info("Submitting Kijiji ad via local vision fallback")
         else:
+            label = ""
+            try:
+                label = (await button.inner_text()).strip()
+            except Exception:
+                pass
+            if self.choose_category and self.PAID_CONTROL_TEXT.search(label):
+                raise KijijiPaymentRequiredError(
+                    self._unexpected_page_message(
+                        "Kijiji requires payment before this ad can be posted. "
+                        "Posting stopped. Payment was not submitted."
+                    )
+                )
             logger.info("Submitting Kijiji ad")
             await button.click()
         await self.random_delay(2, 4)
+        if self.choose_category:
+            await self._raise_if_payment_required("after submit")
         await self._finish_free_checkout_if_needed()
 
     async def _finish_free_checkout_if_needed(self) -> None:
@@ -1524,6 +1797,13 @@ class KijijiPoster(BasePoster):
         except Exception:
             pass
         if re.search(r"pay|purchase|buy now|credit", label, re.I):
+            if self.choose_category:
+                raise KijijiPaymentRequiredError(
+                    self._unexpected_page_message(
+                        "Kijiji requires payment after the selected category. "
+                        "Posting stopped. Payment was not submitted."
+                    )
+                )
             logger.info("Skipping paid Kijiji checkout control: %s", label)
             return
         logger.info("Confirming Kijiji free listing checkout")
@@ -1583,6 +1863,8 @@ class KijijiPoster(BasePoster):
             if await self._looks_posted():
                 url = page.url
                 return url if "kijiji.ca" in url else None
+            if self.choose_category:
+                await self._raise_if_payment_required("after submit")
             error_text = await self._visible_post_error()
             if error_text and ("p-post-ad" in page.url or "p-select-category" in page.url):
                 raise RuntimeError(
@@ -1598,6 +1880,8 @@ class KijijiPoster(BasePoster):
 
         if await self._looks_posted():
             return page.url
+        if self.choose_category:
+            await self._raise_if_payment_required("after submit")
         raise RuntimeError(
             self._unexpected_page_message(
                 "Kijiji did not confirm that the ad was published."

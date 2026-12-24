@@ -7,6 +7,7 @@ Usage:
     python scheduler.py               # start the scheduler loop
     python scheduler.py --once        # post one draft and exit
     python scheduler.py --dry-run     # fill forms but do not submit
+    python scheduler.py --choose-category  # pause so the operator can pick the Kijiji category
 """
 
 from __future__ import annotations
@@ -105,7 +106,12 @@ def _photo_paths_for_ad(ad: dict[str, Any]) -> list[str]:
     return found
 
 
-def post_draft(db: Database, accounts: dict, dry_run: bool = False) -> int:
+def post_draft(
+    db: Database,
+    accounts: dict,
+    dry_run: bool = False,
+    choose_category: bool = False,
+) -> int:
     """Fetch one draft ad and post it. Returns 0 on success, 1 on failure."""
     ad = db.get_draft_post()
     if not ad:
@@ -141,7 +147,15 @@ def post_draft(db: Database, accounts: dict, dry_run: bool = False) -> int:
     }
 
     if platform == "kijiji":
-        poster = KijijiPoster(headless=not dry_run, dry_run=dry_run)
+        poster = KijijiPoster(
+            headless=not dry_run,
+            dry_run=dry_run,
+            choose_category=choose_category,
+        )
+        if choose_category:
+            logger.info(
+                "Kijiji posting will pause at the category step for a manual choice"
+            )
     elif platform == "facebook":
         poster = FacebookMarketplacePoster(headless=not dry_run, dry_run=dry_run)
     else:
@@ -168,6 +182,9 @@ def post_draft(db: Database, accounts: dict, dry_run: bool = False) -> int:
         return 1
 
     if result.get("success"):
+        if result.get("dry_run"):
+            logger.info("Dry-run finished for ad #%d on %s; ad was not submitted", ad["id"], platform)
+            return 0
         db.update_status(
             ad["id"],
             "posted",
@@ -178,11 +195,25 @@ def post_draft(db: Database, accounts: dict, dry_run: bool = False) -> int:
         return 0
     else:
         db.update_status(ad["id"], "failed", error=result.get("error"))
-        logger.error("Failed to post ad #%d on %s: %s", ad["id"], platform, result.get("error"))
+        if result.get("payment_required"):
+            logger.error(
+                "Kijiji requires payment for ad #%d on %s: %s",
+                ad["id"],
+                platform,
+                result.get("error"),
+            )
+        else:
+            logger.error("Failed to post ad #%d on %s: %s", ad["id"], platform, result.get("error"))
         return 1
 
 
-def run_scheduler(config: dict, db: Database, accounts: dict, dry_run: bool = False) -> None:
+def run_scheduler(
+    config: dict,
+    db: Database,
+    accounts: dict,
+    dry_run: bool = False,
+    choose_category: bool = False,
+) -> None:
     """Run the scheduler loop until interrupted."""
     schedule_cfg = config.get("schedule", {})
     interval = schedule_cfg.get("interval_minutes", 240)
@@ -193,7 +224,7 @@ def run_scheduler(config: dict, db: Database, accounts: dict, dry_run: bool = Fa
         if not is_active_hours(active_start, active_end):
             logger.debug("Outside active hours — skipping")
             return
-        post_draft(db, accounts, dry_run=dry_run)
+        post_draft(db, accounts, dry_run=dry_run, choose_category=choose_category)
 
     schedule.every(interval).minutes.do(job)
 
@@ -202,6 +233,7 @@ def run_scheduler(config: dict, db: Database, accounts: dict, dry_run: bool = Fa
     logger.info("  Interval: every %d minutes", interval)
     logger.info("  Active hours: %s – %s", active_start, active_end)
     logger.info("  Dry-run: %s", dry_run)
+    logger.info("  Choose category: %s", choose_category)
     logger.info("=" * 50)
 
     job()  # run once immediately
@@ -220,6 +252,11 @@ def main() -> None:
     parser.add_argument("--accounts", default=str(DEFAULT_ACCOUNTS), help="Path to accounts.yaml")
     parser.add_argument("--dry-run", action="store_true", help="Fill forms but do not submit")
     parser.add_argument("--once", action="store_true", help="Post one draft and exit")
+    parser.add_argument(
+        "--choose-category",
+        action="store_true",
+        help="Pause on the Kijiji category step so the operator can choose in Chrome",
+    )
     args = parser.parse_args()
 
     config = load_config(Path(args.config))
@@ -229,9 +266,22 @@ def main() -> None:
     db = Database(db_path)
 
     if args.once:
-        sys.exit(post_draft(db, accounts, dry_run=args.dry_run))
+        sys.exit(
+            post_draft(
+                db,
+                accounts,
+                dry_run=args.dry_run,
+                choose_category=args.choose_category,
+            )
+        )
     else:
-        run_scheduler(config, db, accounts, dry_run=args.dry_run)
+        run_scheduler(
+            config,
+            db,
+            accounts,
+            dry_run=args.dry_run,
+            choose_category=args.choose_category,
+        )
 
 
 if __name__ == "__main__":

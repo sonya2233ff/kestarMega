@@ -139,8 +139,21 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Target platform (default: ad's platform field)")
     post_cmd.add_argument("--dry-run", action="store_true",
                           help="Fill the form but do not submit (saves screenshot)")
+    post_cmd.add_argument(
+        "--choose-category",
+        action="store_true",
+        help="Pause on the Kijiji category step so the operator can choose in Chrome",
+    )
 
-    sub.add_parser("schedule", help="Start the automated posting scheduler")
+    schedule_cmd = sub.add_parser("schedule", help="Start the automated posting scheduler")
+    schedule_cmd.add_argument("--dry-run", action="store_true",
+                              help="Fill forms but do not submit")
+    schedule_cmd.add_argument("--once", action="store_true", help="Post one draft and exit")
+    schedule_cmd.add_argument(
+        "--choose-category",
+        action="store_true",
+        help="Pause on the Kijiji category step so the operator can choose in Chrome",
+    )
     return parser
 
 
@@ -273,10 +286,19 @@ def cmd_post(args: argparse.Namespace, db: Database, config: dict[str, Any]) -> 
     print(f"🚀  Posting ad #{ad['id']} to {platform}...")
     if args.dry_run:
         print("    (dry-run mode — form will be filled but NOT submitted)")
+    choose_category = bool(getattr(args, "choose_category", False))
+    if choose_category and platform == "kijiji":
+        print("    (choose-category — posting will pause at the Kijiji category step)")
+    elif choose_category:
+        print("    (--choose-category applies to Kijiji only; continuing without a pause)")
 
     if platform == "kijiji":
         from posters.kijiji import KijijiPoster
-        poster = KijijiPoster(headless=False, dry_run=args.dry_run)
+        poster = KijijiPoster(
+            headless=False,
+            dry_run=args.dry_run,
+            choose_category=choose_category,
+        )
     elif platform == "facebook":
         from posters.facebook import FacebookMarketplacePoster
         poster = FacebookMarketplacePoster(headless=False, dry_run=args.dry_run)
@@ -330,13 +352,20 @@ def cmd_post(args: argparse.Namespace, db: Database, config: dict[str, Any]) -> 
         return 1
 
     if result.get("success"):
+        if result.get("dry_run"):
+            print(f"✅  Dry-run finished for ad #{ad['id']} on {platform}; ad was not submitted")
+            return 0
         db.update_status(ad["id"], "posted", url=result.get("url"))
         print(f"✅  Ad #{ad['id']} posted on {platform}")
         if result.get("url"):
             print(f"    URL: {result['url']}")
     else:
-        db.update_status(ad["id"], "failed", error=result.get("error"))
-        print(f"❌  Posting failed: {result.get('error', 'Unknown error')}")
+        error = result.get("error", "Unknown error")
+        db.update_status(ad["id"], "failed", error=error)
+        if result.get("payment_required"):
+            print(f"❌  Kijiji requires payment: {error}")
+        else:
+            print(f"❌  Posting failed: {error}")
         return 1
     return 0
 
@@ -348,8 +377,15 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     if not scheduler_path.is_file():
         print("❌ scheduler.py not found.")
         return 1
+    cmd = [sys.executable, str(scheduler_path)]
+    if getattr(args, "dry_run", False):
+        cmd.append("--dry-run")
+    if getattr(args, "once", False):
+        cmd.append("--once")
+    if getattr(args, "choose_category", False):
+        cmd.append("--choose-category")
     print("⏳ Starting scheduler...")
-    subprocess.run([sys.executable, str(scheduler_path)])
+    subprocess.run(cmd)
     return 0
 
 
