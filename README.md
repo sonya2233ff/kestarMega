@@ -92,7 +92,21 @@ python main.py mark --id 2 --status failed
 python main.py stats
 ```
 
-Опублікувати одне оголошення (потрібні логін і пароль у `accounts.yaml`):
+Перед постингом запустіть звичайний Google Chrome з віддаленим налагодженням
+і залиште це вікно відкритим. Playwright підключається до вже відкритого Chrome
+на порту `9222` і не запускає окремий браузер.
+
+Windows (PowerShell), після повного закриття Chrome:
+
+```powershell
+& "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\kestar-chrome"
+```
+
+У цьому вікні увійдіть на Kijiji і Facebook. Якщо сайт просить код з email,
+введіть його один раз у цьому Chrome. Потім запускайте постинг, не закриваючи Chrome.
+
+Опублікувати одне оголошення (потрібні логін і пароль у `accounts.yaml`,
+якщо сесія в Chrome ще не увійшла):
 
 ```bash
 python main.py post --id 1 --platform kijiji
@@ -158,9 +172,15 @@ kestarMega/
 
 ## Обмеження
 
-Чернетки можна публікувати на Kijiji або Facebook Marketplace через Playwright.
-Для цього заповніть `accounts.yaml`. Без логіна й пароля команди `post` і `schedule`
-завершуються з помилкою і не змінюють статус чернетки.
+Чернетки можна публікувати на Kijiji або Facebook Marketplace через Playwright,
+який підключається до вже відкритого Chrome на `http://127.0.0.1:9222`.
+Якщо Chrome не слухає цей порт, `start()` завершується з явною помилкою.
+Заповніть `accounts.yaml` на випадок, якщо сесія в Chrome ще не увійшла.
+Без логіна й пароля команди `post` і `schedule` завершуються з помилкою
+і не змінюють статус чернетки, доки немає збереженої сесії. Стара адреса
+Kijiji `/p-ad.html` зараз повертає 404; постинг відкриває
+`https://www.kijiji.ca/p-select-category.html`. Поля форми після вибору
+категорії в цьому середовищі не перевірялися наживо.
 
 Тексти описують реальні послуги з сайту: внутрішній демонтаж, гіпсокартон,
 косметичний ремонт і фарбування в рамках turnover. Плитка в шаблонах — це

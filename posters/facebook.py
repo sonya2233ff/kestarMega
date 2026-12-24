@@ -17,14 +17,35 @@ class FacebookMarketplacePoster(BasePoster):
     MARKETPLACE_URL = "https://www.facebook.com/marketplace"
 
     async def login(self, username: str, password: str) -> None:
-        """Log in to Facebook with the given credentials."""
+        """Reuse the Facebook session in the open Chrome window, or sign in if needed."""
+        if not self.page:
+            raise RuntimeError("Poster not started. Call start() first.")
+
         await self.page.goto(self.LOGIN_URL, wait_until="domcontentloaded")
         await self.random_delay(3, 6)
 
-        # Facebook login form
-        await self.fill("#email", username)
-        await self.fill("#pass", password)
-        await self.click('button[name="login"]')
+        if await self._looks_logged_in():
+            logger.info("Facebook session already signed in; skipping credential login")
+            return
+
+        if await self._checkpoint_pending():
+            await self._wait_for_manual_verification()
+            return
+
+        if not username or not password:
+            raise RuntimeError(
+                "Facebook is not signed in in the open Chrome window, and no credentials were provided."
+            )
+
+        # Current logged-out form uses name=email / name=pass. Older pages used #email / #pass.
+        await self.fill('input[name="email"], #email', username)
+        await self.fill('input[name="pass"], #pass', password)
+        try:
+            await self.click('button[name="login"]')
+        except Exception:
+            login_button = self.page.get_by_role("button", name="Log in")
+            await login_button.first.click()
+            await self.random_delay(1.0, 2.0)
         await self.page.wait_for_load_state("networkidle")
         await self.random_delay(3, 6)
 
@@ -35,7 +56,79 @@ class FacebookMarketplacePoster(BasePoster):
         except Exception:
             pass
 
+        if await self._checkpoint_pending():
+            await self._wait_for_manual_verification()
+            return
+
         logger.info("Facebook login completed for %s", username)
+
+    async def _looks_logged_in(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        try:
+            email = page.locator('input[name="email"], #email')
+            password = page.locator('input[name="pass"], #pass')
+            if await email.count() and await email.first.is_visible():
+                return False
+            if await password.count() and await password.first.is_visible():
+                return False
+        except Exception:
+            pass
+        try:
+            body = (await page.locator("body").inner_text(timeout=2_000)).lower()
+            if "log into facebook" in body or "email or mobile number" in body:
+                return False
+        except Exception:
+            pass
+        url = page.url.lower()
+        if "facebook.com" not in url:
+            return False
+        if any(token in url for token in ("/login", "checkpoint", "two_factor", "recover")):
+            return False
+        return True
+
+    async def _checkpoint_pending(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        url = page.url.lower()
+        if any(token in url for token in ("checkpoint", "two_factor", "two-factor")):
+            return True
+        try:
+            body = (await page.locator("body").inner_text(timeout=2_000)).lower()
+        except Exception:
+            return False
+        return any(
+            phrase in body
+            for phrase in (
+                "enter the code",
+                "confirmation code",
+                "check your email",
+                "we sent you a code",
+                "approve this login",
+            )
+        )
+
+    async def _wait_for_manual_verification(self) -> None:
+        page = self.page
+        if not page:
+            return
+        logger.info(
+            "Facebook asked for a verification step. Complete it in the open Chrome window."
+        )
+        elapsed = 0
+        timeout_ms = 180_000
+        while elapsed <= timeout_ms:
+            if await self._looks_logged_in() and not await self._checkpoint_pending():
+                logger.info("Facebook verification completed in the existing Chrome session")
+                return
+            await page.wait_for_timeout(1_000)
+            elapsed += 1_000
+        raise RuntimeError(
+            "Facebook is still waiting for verification. "
+            "Complete the check in the open Chrome window, then retry."
+        )
 
     async def create_ad(self, ad_data: dict[str, Any]) -> dict[str, Any]:
         """Create and publish (or dry-run) a listing on Facebook Marketplace.

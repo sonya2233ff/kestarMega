@@ -8,16 +8,24 @@ import random
 from pathlib import Path
 from typing import Any
 
-from playwright.async_api import async_playwright, Browser, Page
+from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 
 logger = logging.getLogger("poster")
 
+CDP_URL = "http://127.0.0.1:9222"
+CHROME_NOT_LISTENING = (
+    "Chrome is not listening on http://127.0.0.1:9222. "
+    "Start Google Chrome with --remote-debugging-port=9222, leave that window open, "
+    "then run the poster again."
+)
+
 
 class BasePoster:
-    """Base class for posting ads via Playwright-driven browser automation.
+    """Base class for posting ads via Playwright attached to an existing Chrome.
 
     Subclasses implement platform-specific logic (login, form filling, submission)
-    while this class provides shared browser lifecycle and utility methods.
+    while this class connects over CDP, opens one tab in the operator's Chrome,
+    and closes only that tab when finished.
     """
 
     def __init__(self, headless: bool = True, dry_run: bool = False) -> None:
@@ -25,6 +33,7 @@ class BasePoster:
         self.dry_run = dry_run
         self._playwright = None
         self.browser: Browser | None = None
+        self.context: BrowserContext | None = None
         self.page: Page | None = None
 
     # ------------------------------------------------------------------
@@ -32,20 +41,55 @@ class BasePoster:
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Launch a Chromium browser instance and open a new page."""
+        """Attach to Chrome on port 9222 and open a new tab in the existing context."""
         self._playwright = await async_playwright().start()
-        self.browser = await self._playwright.chromium.launch(headless=self.headless)
-        self.page = await self.browser.new_page()
+        try:
+            self.browser = await self._playwright.chromium.connect_over_cdp(CDP_URL)
+        except Exception as exc:
+            await self._stop_playwright()
+            raise RuntimeError(CHROME_NOT_LISTENING) from exc
+
+        if not self.browser.contexts:
+            await self.close()
+            raise RuntimeError(
+                "Chrome is listening on http://127.0.0.1:9222 but has no open browser context."
+            )
+
+        self.context = self.browser.contexts[0]
+        self.page = await self.context.new_page()
         self.page.set_default_timeout(30_000)
-        logger.info("Browser started (headless=%s, dry_run=%s)", self.headless, self.dry_run)
+        logger.info(
+            "Attached to existing Chrome at %s (dry_run=%s)",
+            CDP_URL,
+            self.dry_run,
+        )
 
     async def close(self) -> None:
-        """Close the browser and release resources."""
+        """Close only the poster tab and disconnect. Leave the operator's Chrome open."""
+        if self.page:
+            try:
+                await self.page.close()
+            except Exception:
+                logger.debug("Poster tab was already closed", exc_info=True)
+            self.page = None
         if self.browser:
-            await self.browser.close()
+            try:
+                # connect_over_cdp: close() disconnects; it must not quit Chrome.
+                await self.browser.close()
+            except Exception:
+                logger.debug("CDP disconnect failed", exc_info=True)
+            self.browser = None
+        self.context = None
+        await self._stop_playwright()
+        logger.info("Closed poster tab and disconnected from Chrome")
+
+    async def _stop_playwright(self) -> None:
         if self._playwright:
-            await self._playwright.stop()
-        logger.info("Browser closed")
+            try:
+                await self._playwright.stop()
+            except Exception:
+                logger.debug("Playwright stop failed", exc_info=True)
+            self._playwright = None
 
     # ------------------------------------------------------------------
     # Utility helpers
@@ -113,4 +157,3 @@ class BasePoster:
         Returns dict with keys: success (bool), url (str | None), error (str | None)
         """
         raise NotImplementedError
-
