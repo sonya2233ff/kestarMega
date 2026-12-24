@@ -132,6 +132,20 @@ python main.py post --id 1 --platform kijiji
 python main.py post --id 1 --platform facebook --dry-run
 ```
 
+За замовчуванням Kijiji сам обирає категорію Services за чернеткою.
+Щоб вибрати категорію вручну, додайте `--choose-category`. Після заголовка
+постинг зупиняється на кроці категорії і чекає, поки оператор вибере її
+у вже відкритому вікні Chrome. Далі форма заповнюється як звичайно.
+Якщо після цього вибору Kijiji вимагає оплату, постинг зупиняється і
+повідомляє, що потрібна оплата. Оплату скрипт не проводить.
+
+```bash
+python main.py post --id 1 --platform kijiji --choose-category
+python main.py post --id 1 --platform kijiji --choose-category --dry-run
+python scheduler.py --once --choose-category
+python scheduler.py --choose-category
+```
+
 Планувальник:
 
 ```bash
@@ -208,6 +222,8 @@ Kijiji `/p-ad.html` зараз повертає 404; постинг відкри
 заголовок оголошення і кнопку Next, потім показує дерево категорій
 кнопками, а не випадний список Category. Чернетки Kestar ідуть у
 Services → Skilled Trades → відповідну підкатегорію послуги.
+З `--choose-category` автоматичний вибір не виконується: оператор сам
+клікає категорію в Chrome, після чого постинг продовжується.
 Після категорії постинг заповнює форму деталей, додає фото з оголошення
 (WebP конвертується в JPEG, бо Kijiji приймає JPEG/PNG/GIF/BMP) і ставить
 локацію з міста оголошення або `Vaughan, ON`, якщо адреси немає. Kijiji
