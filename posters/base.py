@@ -91,8 +91,8 @@ class BasePoster:
         logger.info("Uploaded %d file(s)", len(resolved))
 
     # ------------------------------------------------------------------
-    // Placeholder — subclasses override
-    // ------------------------------------------------------------------
+    # Placeholder — subclasses override
+    # ------------------------------------------------------------------
 
     async def login(self, url: str, username_sel: str, password_sel: str,
                     username: str, password: str) -> None:

@@ -35,3 +35,9 @@ settings:
   imagespath: "./images"
   default_platform: "manual"
   default_location: "Vaughan, ON"
+
+schedule:
+  posts_per_day: 4
+  interval_minutes: 240
+  active_start: "09:00"
+  active_end: "21:00"

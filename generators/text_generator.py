@@ -129,7 +129,7 @@ class TextGenerator:
             "images": images,
             "template_used": template_used,
             "variations_count": variations_count,
-            "status": "pending",
+            "status": "draft",
         }
 
     def load_images(self, category: str) -> list[str]:

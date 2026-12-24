@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""CLI for Kestar Property Services local ad drafts.
+"""CLI for Kestar Property Services local ad drafts and posting.
 
 This tool stores templates, photos, and generated copy on disk.
-It does not post to classifieds sites and does not need API keys.
+Posting to Kijiji or Facebook Marketplace uses Playwright and accounts.yaml.
 """
 
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,15 @@ if str(ROOT) not in sys.path:
 
 from db.database import ALLOWED_STATUSES, EXPORT_FORMATS, Database, DatabaseError
 from generators.text_generator import TextGenerator, TextGeneratorError
+from scheduler import (
+    DEFAULT_ACCOUNTS,
+    POSTING_PLATFORMS,
+    SchedulerError,
+    load_accounts,
+    load_app_config,
+    post_stored_ad,
+    resolve_platform,
+)
 
 DEFAULT_CONFIG = ROOT / "config.yaml"
 
@@ -70,6 +80,8 @@ def load_config(path: Path) -> dict[str, Any]:
         "templates_path": ROOT / "templates",
         "default_platform": str(settings.get("default_platform") or "manual"),
         "default_location": str(settings.get("default_location") or "Vaughan, ON"),
+        "phone": str(business.get("phone") or "647-770-4820"),
+        "schedule": data.get("schedule") or {},
     }
 
 
@@ -84,8 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="main.py",
         description=(
-            "Generate local service-ad drafts for Kestar Property Services. "
-            "Copy is stored in SQLite for manual posting."
+            "Generate local service-ad drafts for Kestar Property Services "
+            "and post them to Kijiji or Facebook Marketplace."
         ),
     )
     parser.add_argument(
@@ -109,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument(
         "--status",
         default=None,
-        choices=ALLOWED_STATUSES,
+        choices=(*ALLOWED_STATUSES, "pending"),
         help="Filter by status",
     )
 
@@ -120,15 +132,52 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--status",
         default=None,
-        choices=ALLOWED_STATUSES,
+        choices=(*ALLOWED_STATUSES, "pending"),
         help="Filter by status",
     )
 
     mark = sub.add_parser("mark", help="Update an ad status after manual posting")
     mark.add_argument("--id", type=int, required=True, dest="ad_id")
-    mark.add_argument("--status", required=True, choices=ALLOWED_STATUSES)
+    mark.add_argument("--status", required=True, choices=(*ALLOWED_STATUSES, "pending"))
 
     sub.add_parser("categories", help="List configured categories and template files")
+    sub.add_parser("stats", help="Print ad totals by status, category, and platform")
+
+    post = sub.add_parser("post", help="Publish one stored ad via Playwright")
+    post.add_argument("--id", type=int, required=True, dest="ad_id")
+    post.add_argument("--platform", required=True, choices=POSTING_PLATFORMS)
+    post.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Fill the poster form without submitting",
+    )
+    post.add_argument(
+        "--accounts",
+        default=str(DEFAULT_ACCOUNTS),
+        help="Path to accounts.yaml (default: ./accounts.yaml)",
+    )
+    post.add_argument(
+        "--headed",
+        action="store_true",
+        help="Show the browser window instead of running headless",
+    )
+
+    sched = sub.add_parser("schedule", help="Run scheduler.py")
+    sched.add_argument(
+        "--once",
+        action="store_true",
+        help="Post one draft ad and exit",
+    )
+    sched.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Fill the poster form without submitting",
+    )
+    sched.add_argument(
+        "--accounts",
+        default=str(DEFAULT_ACCOUNTS),
+        help="Path to accounts.yaml (default: ./accounts.yaml)",
+    )
     return parser
 
 
@@ -191,6 +240,70 @@ def cmd_mark(args: argparse.Namespace, db: Database) -> int:
     return 0
 
 
+def cmd_stats(db: Database) -> int:
+    stats = db.get_stats()
+    print(f"Total: {stats['total']}")
+    print("By status:")
+    for status, count in stats["by_status"].items():
+        print(f"  {status}: {count}")
+    print("By category:")
+    if stats["by_category"]:
+        for category, count in sorted(stats["by_category"].items()):
+            print(f"  {category}: {count}")
+    else:
+        print("  (none)")
+    print("By platform:")
+    if stats["by_platform"]:
+        for platform, count in sorted(stats["by_platform"].items()):
+            print(f"  {platform}: {count}")
+    else:
+        print("  (none)")
+    return 0
+
+
+def cmd_post(args: argparse.Namespace, config: dict[str, Any], db: Database) -> int:
+    ad = db.get_ad(args.ad_id)
+    if ad is None:
+        raise DatabaseError(f"Ad id {args.ad_id} was not found")
+    accounts = load_accounts(Path(args.accounts))
+    platform = resolve_platform(ad, config, override=args.platform)
+    result = post_stored_ad(
+        db=db,
+        ad=ad,
+        platform=platform,
+        config=config,
+        accounts=accounts,
+        dry_run=args.dry_run,
+        headless=not args.headed,
+        update_status=not args.dry_run,
+    )
+    if result.get("success"):
+        if args.dry_run:
+            print(f"Dry-run succeeded for ad #{ad['id']} on {platform}.")
+        else:
+            print(f"Posted ad #{ad['id']} on {platform}: {result.get('url') or '(URL unknown)'}")
+        return 0
+    print(f"Posting failed for ad #{ad['id']}: {result.get('error') or 'unknown error'}", file=sys.stderr)
+    return 1
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    command = [
+        sys.executable,
+        str(ROOT / "scheduler.py"),
+        "--config",
+        str(args.config),
+        "--accounts",
+        str(args.accounts),
+    ]
+    if args.once:
+        command.append("--once")
+    if args.dry_run:
+        command.append("--dry-run")
+    completed = subprocess.run(command, check=False)
+    return int(completed.returncode)
+
+
 def cmd_categories(config: dict[str, Any], gen: TextGenerator) -> int:
     templates = set(gen.available_categories())
     print("Configured categories:")
@@ -211,7 +324,7 @@ def _store_generated_ad(db: Database, ad: dict[str, Any]) -> int:
         title=ad["title"],
         description=ad["description"],
         location=ad["location"],
-        status=ad.get("status") or "pending",
+        status=ad.get("status") or "draft",
     )
     db.record_template_use(
         category=ad["category"],
@@ -244,6 +357,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         config = load_config(Path(args.config))
+        # Keep scheduler config loading aligned with config.yaml, including schedule.
+        scheduler_config = load_app_config(Path(args.config))
+        config["phone"] = scheduler_config["phone"]
+        config["images_path"] = scheduler_config["images_path"]
         db = Database(config["database_path"])
         gen = TextGenerator(
             templates_dir=config["templates_path"],
@@ -262,9 +379,15 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_mark(args, db)
         if args.command == "categories":
             return cmd_categories(config, gen)
+        if args.command == "stats":
+            return cmd_stats(db)
+        if args.command == "post":
+            return cmd_post(args, config, db)
+        if args.command == "schedule":
+            return cmd_schedule(args)
         parser.error(f"Unknown command: {args.command}")
         return 2
-    except (ConfigError, DatabaseError, TextGeneratorError) as exc:
+    except (ConfigError, DatabaseError, TextGeneratorError, SchedulerError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
