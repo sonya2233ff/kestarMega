@@ -27,6 +27,49 @@ class KijijiPoster(BasePoster):
     # /p-ad.html currently 404s. Kijiji's Post Ad button opens this category page.
     POST_AD_URL = "https://www.kijiji.ca/p-select-category.html"
     MANUAL_VERIFY_TIMEOUT_MS = 180_000
+    TITLE_MAX_LEN = 64
+    DEFAULT_LOCATION_ID = 1700274  # Markham / York Region, covers Vaughan
+    DEFAULT_LOCATION_URL = "https://www.kijiji.ca/b-markham-york-region/l1700274"
+
+    # Live j-select-category.json tree, Dec 2026. These are service leaves, not a combobox.
+    SERVICE_CATEGORY_PATHS: dict[str, tuple[str, ...]] = {
+        "renovation": (
+            "Services",
+            "Skilled Trades",
+            "Renovations, General Contracting & Handyman",
+        ),
+        "demolition": (
+            "Services",
+            "Skilled Trades",
+            "Excavation, Demolition & Waterproofing",
+        ),
+        "drywall": ("Services", "Skilled Trades", "Drywall & Stucco Removal"),
+        "painting": ("Services", "Skilled Trades", "Painters & Painting"),
+        "tiling": ("Services", "Skilled Trades", "Flooring"),
+        "general": (
+            "Services",
+            "Skilled Trades",
+            "Renovations, General Contracting & Handyman",
+        ),
+    }
+    CITY_LOCATION_IDS: dict[str, int] = {
+        "vaughan": 1700274,
+        "woodbridge": 1700274,
+        "maple": 1700274,
+        "kleinburg": 1700274,
+        "richmond hill": 1700274,
+        "thornhill": 1700274,
+        "toronto": 1700273,
+        "north york": 1700273,
+        "scarborough": 1700273,
+        "etobicoke": 1700273,
+        "mississauga": 1700272,
+        "brampton": 1700272,
+        "oakville": 1700272,
+        "burlington": 1700272,
+        "milton": 1700272,
+        "hamilton": 1700272,
+    }
 
     EMAIL_SELECTORS = (
         "#username",
@@ -535,61 +578,463 @@ class KijijiPoster(BasePoster):
             photo_paths – list of file paths to upload
         """
         try:
+            if not self.page:
+                raise RuntimeError("Poster not started. Call start() first.")
+
+            title = self._clip_title(str(ad_data.get("title") or "").strip())
+            description = str(ad_data.get("description") or "").strip()
+            if len(title) < 8:
+                raise RuntimeError("Kijiji titles need at least 8 characters.")
+            if len(description) < 10:
+                raise RuntimeError("Kijiji descriptions need at least 10 characters.")
+
             await self.page.goto(self.POST_AD_URL, wait_until="domcontentloaded")
-            await self.random_delay(3, 5)
+            await self.random_delay(2, 4)
+            await self._dismiss_consent()
+            await self._raise_if_login_required()
+            await self._ensure_site_location(str(ad_data.get("city") or "Vaughan"))
 
-            # --- Step 1: Category ---
-            category_label = ad_data.get("category", "").strip().lower()
-            # Try to select the appropriate sub‑category under "Services"
-            await self.page.get_by_role("combobox", name="Category").select_option(label=category_label.title())
-            await self.random_delay(1, 2)
+            # Kijiji's category page is title-first: Ad title, Next, then a
+            # button tree. There is no combobox named Category.
+            await self._enter_seed_title(title)
+            await self._choose_service_category(str(ad_data.get("category") or ""))
+            await self._open_details_form()
+            await self._fill_details_form(ad_data, title, description)
 
-            # --- Step 2: Title ---
-            await self.fill('input[name="title"]', ad_data.get("title", ""))
-
-            # --- Step 3: Description ---
-            await self.fill('textarea[name="description"]', ad_data.get("description", ""))
-
-            # --- Step 4: Price ---
-            price = ad_data.get("price")
-            if price and str(price).strip() not in ("", "0", "None"):
-                await self.fill('input[name="price"]', str(price))
-            else:
-                # Mark as "Free" / "To be discussed"
-                try:
-                    await self.click('label:has-text("Free")')
-                except Exception:
-                    pass  # field may not exist
-
-            # --- Step 5: Location ---
-            city = ad_data.get("city", "Vaughan")
-            await self.fill('input[name="city"]', city)
-
-            # --- Step 6: Phone ---
-            phone = ad_data.get("phone", "647-770-4820")
-            await self.fill('input[name="phone"]', phone)
-
-            # --- Step 7: Photos ---
-            photos = ad_data.get("photo_paths") or []
-            if photos:
-                await self.upload_files('input[type="file"]', photos)
-
-            # --- Step 8: Submit or dry-run ---
             if self.dry_run:
                 await self.screenshot("kijiji_dry_run")
                 logger.info("Dry-run: ad form filled, submission skipped")
                 return {"success": True, "url": None, "dry_run": True}
 
-            await self.click('button:has-text("Post Ad")')
-            await self.page.wait_for_load_state("networkidle")
+            await self._submit_ad()
+            await self.page.wait_for_load_state("domcontentloaded")
             await self.random_delay(3, 5)
 
-            # Try to grab the published ad URL
             post_url = self.page.url if "kijiji.ca/v-" in self.page.url else None
             logger.info("Ad posted on Kijiji: %s", post_url or "(URL unknown)")
             return {"success": True, "url": post_url, "dry_run": False}
 
         except Exception as exc:
             logger.error("Kijiji posting failed: %s", exc)
-            await self.screenshot("kijiji_error")
+            await self._safe_screenshot("kijiji_error")
             return {"success": False, "url": None, "error": str(exc)}
+
+    def _clip_title(self, title: str) -> str:
+        if len(title) <= self.TITLE_MAX_LEN:
+            return title
+        clipped = title[: self.TITLE_MAX_LEN].rstrip(" |-")
+        return clipped or title[: self.TITLE_MAX_LEN]
+
+    def _category_path(self, category: str) -> tuple[str, ...]:
+        key = category.strip().lower()
+        return self.SERVICE_CATEGORY_PATHS.get(
+            key,
+            self.SERVICE_CATEGORY_PATHS["general"],
+        )
+
+    def _location_id_for_city(self, city: str) -> int:
+        key = city.strip().lower().replace(", on", "").strip()
+        return self.CITY_LOCATION_IDS.get(key, self.DEFAULT_LOCATION_ID)
+
+    async def _raise_if_login_required(self) -> None:
+        page = self.page
+        assert page is not None
+        host = urlparse(page.url).hostname or ""
+        path = urlparse(page.url).path or ""
+        if host == "id.kijiji.ca" or "login" in path or path.startswith("/consumer/login"):
+            raise RuntimeError(
+                "Kijiji asked for sign-in before the post-ad category page. "
+                "Sign in in the open Chrome window, then retry."
+            )
+        if await self._login_form_visible():
+            raise RuntimeError(
+                "Kijiji showed the sign-in form instead of the post-ad page. "
+                "Sign in in the open Chrome window, then retry."
+            )
+
+    async def _ensure_site_location(self, city: str) -> None:
+        """Kijiji may ask for an area before it will show the post-ad form."""
+        page = self.page
+        assert page is not None
+        prompt = page.get_by_text(re.compile(r"to see classifieds ads or post your own ad", re.I))
+        try:
+            needs_location = await prompt.count() > 0 and await prompt.first.is_visible()
+        except Exception:
+            needs_location = False
+        if not needs_location:
+            return
+        location_id = self._location_id_for_city(city)
+        location_url = f"https://www.kijiji.ca/b-markham-york-region/l{location_id}"
+        if location_id == 1700273:
+            location_url = "https://www.kijiji.ca/b-city-of-toronto/l1700273"
+        elif location_id == 1700272:
+            location_url = "https://www.kijiji.ca/b-gta-greater-toronto-area/l1700272"
+        logger.info("Setting Kijiji posting area via %s", location_url)
+        await page.goto(location_url, wait_until="domcontentloaded")
+        await self.random_delay(1, 2)
+        await self._dismiss_consent()
+        await page.goto(self.POST_AD_URL, wait_until="domcontentloaded")
+        await self.random_delay(1.5, 3)
+        await self._dismiss_consent()
+        await self._raise_if_login_required()
+
+    async def _first_visible(self, locators: list[Locator], timeout_ms: int = 8_000) -> Locator | None:
+        deadline_steps = max(1, timeout_ms // 250)
+        for _ in range(deadline_steps):
+            for locator in locators:
+                try:
+                    if await locator.count() == 0:
+                        continue
+                    target = locator.first
+                    if await target.is_visible():
+                        return target
+                except Exception:
+                    continue
+            if self.page:
+                await self.page.wait_for_timeout(250)
+        return None
+
+    async def _enter_seed_title(self, title: str) -> None:
+        page = self.page
+        assert page is not None
+        if await self._details_form_visible():
+            return
+        field = await self._first_visible(
+            [
+                page.get_by_role("textbox", name=re.compile(r"ad title|titre", re.I)),
+                page.locator("textarea#AdTitleForm"),
+                page.locator('textarea[name="AdTitleForm"]'),
+                page.locator('input[data-testid="category-search-input"]'),
+                page.locator('input[placeholder*="title" i]'),
+                page.locator('input[name="categoryKeyword"]'),
+                page.get_by_label(re.compile(r"ad title|titre", re.I)),
+            ],
+            timeout_ms=20_000,
+        )
+        if field is None:
+            # Some sessions land on the category tree without a title seed.
+            if await self._category_option_visible("Services"):
+                return
+            raise RuntimeError(
+                self._unexpected_page_message(
+                    "Kijiji post-ad page did not show the Ad title field or category list."
+                )
+            )
+        await field.click()
+        await field.fill(title)
+        await self.random_delay(0.4, 1.0)
+        next_btn = await self._first_visible(
+            [
+                page.get_by_role("button", name=re.compile(r"^(next|suivant|continue)$", re.I)),
+                page.locator('button[aria-controls="CategorySuggestion"]'),
+                page.locator('button[data-testid="next-button"]'),
+            ],
+            timeout_ms=8_000,
+        )
+        if next_btn is not None:
+            await next_btn.click()
+        else:
+            await field.press("Enter")
+        await self.random_delay(1.0, 2.0)
+
+    async def _category_option_visible(self, label: str) -> bool:
+        page = self.page
+        assert page is not None
+        option = await self._category_option(label)
+        return option is not None
+
+    async def _category_option(self, label: str) -> Locator | None:
+        page = self.page
+        assert page is not None
+        pattern = re.compile(rf"^{re.escape(label)}$", re.I)
+        return await self._first_visible(
+            [
+                page.get_by_role("button", name=pattern),
+                page.get_by_role("link", name=pattern),
+                page.get_by_role("option", name=pattern),
+                page.locator("#CategorySuggestion").get_by_role("button", name=pattern),
+                page.locator(f'button:text-is("{label}")'),
+            ],
+            timeout_ms=12_000,
+        )
+
+    async def _choose_service_category(self, category: str) -> None:
+        page = self.page
+        assert page is not None
+        if await self._details_form_visible():
+            change = await self._first_visible(
+                [
+                    page.get_by_role("button", name=re.compile(r"change category", re.I)),
+                    page.get_by_role("link", name=re.compile(r"change category", re.I)),
+                    page.get_by_text(re.compile(r"^change category$", re.I)),
+                ],
+                timeout_ms=2_000,
+            )
+            if change is None:
+                logger.info("Kijiji details form already open; keeping the current category")
+                return
+            await change.click()
+            await self.random_delay(0.8, 1.5)
+
+        manual = await self._first_visible(
+            [
+                page.get_by_role("button", name=re.compile(r"manually select a category", re.I)),
+                page.get_by_text(re.compile(r"manually select a category", re.I)),
+            ],
+            timeout_ms=2_000,
+        )
+        if manual is not None:
+            await manual.click()
+            await self.random_delay(0.5, 1.0)
+
+        path = self._category_path(category)
+        for index, label in enumerate(path):
+            if await self._details_form_visible():
+                return
+            option = await self._category_option(label)
+            if option is None:
+                raise RuntimeError(
+                    self._unexpected_page_message(
+                        f'Kijiji did not offer category "{label}" '
+                        f'while walking {" > ".join(path[: index + 1])}.'
+                    )
+                )
+            await option.click()
+            await self.random_delay(0.8, 1.6)
+        logger.info("Selected Kijiji category path: %s", " > ".join(path))
+
+    async def _details_form_visible(self) -> bool:
+        page = self.page
+        if not page:
+            return False
+        if "p-post-ad.html" in page.url:
+            return True
+        field = await self._first_visible(
+            [
+                page.get_by_role("textbox", name=re.compile(r"^description", re.I)),
+                page.locator('textarea[name="description"]'),
+                page.locator("#pstad-descrptn"),
+                page.locator('textarea[data-testid="description-input"]'),
+            ],
+            timeout_ms=500,
+        )
+        return field is not None
+
+    async def _open_details_form(self) -> None:
+        page = self.page
+        assert page is not None
+        if await self._details_form_visible():
+            return
+        # Services can show a free vs paid visibility step before the form.
+        await self._choose_free_package_if_needed()
+        for _ in range(20):
+            if await self._details_form_visible():
+                return
+            await page.wait_for_timeout(500)
+        raise RuntimeError(
+            self._unexpected_page_message(
+                "Kijiji did not open the ad details form after category selection."
+            )
+        )
+
+    async def _choose_free_package_if_needed(self) -> None:
+        page = self.page
+        assert page is not None
+        if await self._details_form_visible():
+            return
+        free = await self._first_visible(
+            [
+                page.get_by_role("button", name=re.compile(r"free listing|post for free|^free$", re.I)),
+                page.get_by_role("radio", name=re.compile(r"free", re.I)),
+                page.locator('label:has-text("Free")'),
+                page.locator('[data-testid="package-0-bottom-select"]').filter(
+                    has_text=re.compile(r"free", re.I)
+                ),
+            ],
+            timeout_ms=2_500,
+        )
+        if free is None:
+            return
+        label = ""
+        try:
+            label = (await free.inner_text()).strip()
+        except Exception:
+            pass
+        # Never continue into a paid checkout from this helper.
+        if re.search(r"checkout|pay|purchase|buy", label, re.I):
+            return
+        logger.info("Selecting Kijiji free listing option before the details form")
+        await free.click()
+        await self.random_delay(1.0, 2.0)
+
+    async def _fill_details_form(
+        self,
+        ad_data: dict[str, Any],
+        title: str,
+        description: str,
+    ) -> None:
+        page = self.page
+        assert page is not None
+
+        title_field = await self._first_visible(
+            [
+                page.locator('input[name="title"]'),
+                page.locator("#postad-title"),
+                page.locator('input[data-testid="title-input"]'),
+                page.get_by_role("textbox", name=re.compile(r"ad title", re.I)),
+                page.get_by_label(re.compile(r"ad title", re.I)),
+            ],
+            timeout_ms=8_000,
+        )
+        if title_field is not None:
+            current = ""
+            try:
+                current = await title_field.input_value()
+            except Exception:
+                current = ""
+            if current.strip() != title:
+                await title_field.fill(title)
+                await self.random_delay(0.3, 0.8)
+
+        description_field = await self._first_visible(
+            [
+                page.get_by_role("textbox", name=re.compile(r"^description", re.I)),
+                page.locator('textarea[name="description"]'),
+                page.locator("#pstad-descrptn"),
+                page.locator('textarea[data-testid="description-input"]'),
+                page.get_by_label(re.compile(r"description", re.I)),
+                page.locator('[contenteditable="true"][role="textbox"]'),
+            ],
+            timeout_ms=12_000,
+        )
+        if description_field is None:
+            raise RuntimeError(
+                self._unexpected_page_message("Kijiji ad form has no description field.")
+            )
+        try:
+            await description_field.fill(description)
+        except Exception:
+            await description_field.click()
+            await page.keyboard.type(description)
+        await self.random_delay(0.4, 1.0)
+
+        await self._fill_price(ad_data.get("price"))
+        await self._fill_location(str(ad_data.get("city") or "Vaughan"))
+        await self._fill_phone(str(ad_data.get("phone") or "647-770-4820"))
+
+        photos = ad_data.get("photo_paths") or []
+        if photos:
+            file_input = page.locator('input[type="file"]')
+            if await file_input.count():
+                await self.upload_files('input[type="file"]', photos)
+            else:
+                logger.warning("Kijiji photo input was not found; continuing without photos")
+
+    async def _fill_price(self, price: Any) -> None:
+        page = self.page
+        assert page is not None
+        price_text = "" if price is None else str(price).strip()
+        has_price = price_text not in ("", "0", "None")
+        if has_price:
+            field = await self._first_visible(
+                [
+                    page.locator("#PriceAmount"),
+                    page.locator('input[name="price"]'),
+                    page.locator('input[data-testid="price-input"]'),
+                    page.get_by_label(re.compile(r"^price", re.I)),
+                    page.get_by_role("textbox", name=re.compile(r"price", re.I)),
+                ],
+                timeout_ms=5_000,
+            )
+            if field is not None:
+                await field.fill(price_text)
+                await self.random_delay(0.3, 0.8)
+                return
+        contact = await self._first_visible(
+            [
+                page.get_by_role("radio", name=re.compile(r"please contact|contact", re.I)),
+                page.get_by_label(re.compile(r"please contact", re.I)),
+                page.locator('label:has-text("Please Contact")'),
+                page.get_by_role("radio", name=re.compile(r"^free$", re.I)),
+                page.locator('label:has-text("Free")'),
+            ],
+            timeout_ms=3_000,
+        )
+        if contact is not None:
+            await contact.click()
+            await self.random_delay(0.3, 0.8)
+
+    async def _fill_location(self, city: str) -> None:
+        page = self.page
+        assert page is not None
+        field = await self._first_visible(
+            [
+                page.locator("#location"),
+                page.locator("textarea#location"),
+                page.locator('input[name="location"]'),
+                page.locator('input[name="city"]'),
+                page.locator('input[placeholder*="postal" i]'),
+                page.get_by_label(re.compile(r"location|postal|city", re.I)),
+                page.get_by_role("textbox", name=re.compile(r"location|postal|city", re.I)),
+            ],
+            timeout_ms=5_000,
+        )
+        if field is None:
+            logger.info("Kijiji location field already set or not shown")
+            return
+        query = city.replace(", ON", "").strip() or "Vaughan"
+        await field.click()
+        await field.fill("")
+        await field.press_sequentially(query, delay=40)
+        await self.random_delay(0.6, 1.2)
+        suggestion = await self._first_visible(
+            [
+                page.get_by_role("option").filter(has_text=re.compile(re.escape(query), re.I)),
+                page.locator('div[id^="LocationSelector-item"]'),
+                page.locator('ul[role="listbox"] li'),
+                page.get_by_role("option"),
+            ],
+            timeout_ms=4_000,
+        )
+        if suggestion is not None:
+            await suggestion.click()
+            await self.random_delay(0.4, 0.9)
+
+    async def _fill_phone(self, phone: str) -> None:
+        page = self.page
+        assert page is not None
+        field = await self._first_visible(
+            [
+                page.locator('input[name="phone"]'),
+                page.locator('input[name="phoneNumber"]'),
+                page.locator('input[type="tel"]'),
+                page.get_by_role("textbox", name=re.compile(r"phone|e\.g\. 123", re.I)),
+                page.get_by_placeholder(re.compile(r"123 456|phone", re.I)),
+                page.get_by_label(re.compile(r"phone", re.I)),
+            ],
+            timeout_ms=4_000,
+        )
+        if field is None:
+            logger.info("Kijiji phone field was not shown")
+            return
+        await field.fill(phone)
+        await self.random_delay(0.3, 0.8)
+
+    async def _submit_ad(self) -> None:
+        page = self.page
+        assert page is not None
+        button = await self._first_visible(
+            [
+                page.get_by_role("button", name=re.compile(r"post your ad|post my ad", re.I)),
+                page.locator('[data-testid="checkout-post-btn"]'),
+                page.locator('button[data-testid="post-ad-button"]'),
+                page.get_by_role("button", name=re.compile(r"^post ad$", re.I)),
+            ],
+            timeout_ms=8_000,
+        )
+        if button is None:
+            raise RuntimeError(
+                self._unexpected_page_message("Kijiji Post Your Ad button was not found.")
+            )
+        await button.click()
+        await self.random_delay(2, 4)
