@@ -1,0 +1,14 @@
+# Local runtime data — keep generated ads and caches off git.
+kestar.db
+kestar.db-journal
+*.db
+*.db-journal
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+posts_today.csv
+export_*.csv
+export_*.json
+export_*.txt
